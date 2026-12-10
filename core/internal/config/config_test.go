@@ -1,0 +1,141 @@
+package config
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestDefaultConfigAndValidation(t *testing.T) {
+	cfg := DefaultConfig()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("DefaultConfig failed validation: %v", err)
+	}
+
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal default config: %v", err)
+	}
+	parsed, err := ParseJSON(raw)
+	if err != nil {
+		t.Fatalf("ParseJSON(default): %v", err)
+	}
+	if parsed.SchemaVersion != SchemaVersion {
+		t.Fatalf("expected schema_version %q, got %q", SchemaVersion, parsed.SchemaVersion)
+	}
+}
+
+func TestConfigValidationErrors(t *testing.T) {
+	t.Run("unknown target in policy", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Policies = []Policy{{
+			ID:      "p1",
+			Name:    "bad",
+			Enabled: true,
+			Target:  "nonexistent",
+		}}
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected error for unknown policy target")
+		}
+	})
+
+	t.Run("chain cycle detected", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Tunnels = []Tunnel{
+			{ID: "c1", Name: "c1", Type: TunnelTypeChain, Chain: []string{"c2", "t1"}},
+			{ID: "c2", Name: "c2", Type: TunnelTypeChain, Chain: []string{"c1", "t1"}},
+			{ID: "t1", Name: "t1", Type: TunnelTypeSOCKS5, Address: "127.0.0.1:1080"},
+		}
+		if err := cfg.Validate(); err == nil {
+			t.Fatal("expected error for cyclic tunnel chain")
+		}
+	})
+
+	t.Run("valid 2-hop chain and tunnel group", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Tunnels = []Tunnel{
+			{ID: "hop1", Name: "hop1", Type: TunnelTypeSOCKS5, Address: "127.0.0.1:1080"},
+			{ID: "hop2", Name: "hop2", Type: TunnelTypeHTTP, Address: "127.0.0.1:8080"},
+			{ID: "chain1", Name: "2-hop", Type: TunnelTypeChain, Chain: []string{"hop1", "hop2"}},
+		}
+		cfg.TunnelGroups = []TunnelGroup{
+			{
+				ID:       "grp1",
+				Name:     "Primary Failover",
+				Strategy: StrategyFailover,
+				Members:  []string{"chain1", "hop1"},
+			},
+		}
+		cfg.Policies = []Policy{
+			{
+				ID:      "p1",
+				Name:    "test",
+				Enabled: true,
+				Match:   PolicyMatch{Ports: []string{"443", "8000-8999"}, Protocols: []string{"tcp"}},
+				Target:  "grp1",
+			},
+		}
+		cfg.ApplyDefaults()
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected valid config, got: %v", err)
+		}
+	})
+}
+
+func TestAllSixScenarioTemplates(t *testing.T) {
+	list := ListTemplates()
+	if len(list) != 6 {
+		t.Fatalf("expected 6 scenario templates, got %d", len(list))
+	}
+	expectedNames := map[string]bool{
+		"AI 工具分流":          false,
+		"开发终端与 Git 走指定通道": false,
+		"指定 App 强制走公司通道":  false,
+		"某 App 彻底拦截断网":    false,
+		"内网与本地直连优先":       false,
+		"仅浏览器走代理":         false,
+	}
+	for _, info := range list {
+		if _, ok := expectedNames[info.Name]; !ok {
+			t.Errorf("unexpected template name %q", info.Name)
+		}
+		expectedNames[info.Name] = true
+		cfg, err := BuildTemplate(info.ID, TemplateOptions{
+			ProxyAddress: "127.0.0.1:1080",
+			CorpAddress:  "10.0.0.2:8080",
+			TargetApps:   []string{"Slack.app"},
+			BlockedApps:  []string{"Telemetry.app"},
+		})
+		if err != nil {
+			t.Fatalf("BuildTemplate(%q) failed: %v", info.ID, err)
+		}
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatalf("marshal template %q: %v", info.ID, err)
+		}
+		if _, err := ParseJSON(raw); err != nil {
+			t.Fatalf("round-trip ParseJSON(%q) failed: %v", info.ID, err)
+		}
+	}
+	for name, seen := range expectedNames {
+		if !seen {
+			t.Errorf("missing expected template %q", name)
+		}
+	}
+}
+
+func TestJSONSchemaFileIsValidJSON(t *testing.T) {
+	schemaPath := filepath.Join("..", "..", "..", "spec", "flowgate-config.schema.json")
+	data, err := os.ReadFile(schemaPath)
+	if err != nil {
+		t.Fatalf("read schema %s: %v", schemaPath, err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("schema is not valid JSON: %v", err)
+	}
+	if doc["title"] != "FlowGate Configuration Schema" {
+		t.Fatalf("unexpected schema title: %v", doc["title"])
+	}
+}

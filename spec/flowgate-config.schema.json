@@ -1,0 +1,330 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://flowgate.local/spec/flowgate-config.schema.json",
+  "title": "FlowGate Configuration Schema",
+  "description": "Declarative configuration schema for the FlowGate clean-room dual-gear traffic routing engine (Policies, Tunnels, TunnelGroups, DNS/Fake-IP, and Engine Modes).",
+  "type": "object",
+  "required": ["schema_version", "engine", "dns", "tunnels", "policies", "default_target"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0",
+      "description": "FlowGate configuration schema version."
+    },
+    "profile_name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable name of this routing profile."
+    },
+    "engine": {
+      "$ref": "#/$defs/EngineConfig"
+    },
+    "dns": {
+      "$ref": "#/$defs/DNSConfig"
+    },
+    "local_direct_cidrs": {
+      "type": "array",
+      "description": "IPv4/IPv6 CIDR ranges always routed directly over the physical interface (RFC 1918, RFC 3927, RFC 4193, loopback).",
+      "items": {
+        "type": "string"
+      }
+    },
+    "tunnels": {
+      "type": "array",
+      "description": "Exit tunnels (出口通道) including single-hop proxies and arbitrary N-hop tunnel chains.",
+      "items": {
+        "$ref": "#/$defs/Tunnel"
+      }
+    },
+    "tunnel_groups": {
+      "type": "array",
+      "description": "Logical groups of exit tunnels (通道组) with failover, lowest-RTT, or consistent-hash scheduling.",
+      "items": {
+        "$ref": "#/$defs/TunnelGroup"
+      }
+    },
+    "policies": {
+      "type": "array",
+      "description": "Ordered traffic routing policies (流向策略) evaluated top-to-bottom.",
+      "items": {
+        "$ref": "#/$defs/Policy"
+      }
+    },
+    "default_target": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Fallback target when no policy matches (DIRECT, REJECT, tunnel ID, or tunnel group ID)."
+    }
+  },
+  "$defs": {
+    "EngineConfig": {
+      "type": "object",
+      "required": ["mode"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["local_gateway", "utun_tun"],
+          "description": "Active gear: local_gateway (unprivileged HTTP+SOCKS5 mixed listener) or utun_tun (system-wide macOS utun stack)."
+        },
+        "local_gateway": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "listen_addr": {
+              "type": "string",
+              "default": "127.0.0.1:7890"
+            },
+            "allow_lan": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        },
+        "utun": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "interface_name": {
+              "type": "string",
+              "description": "Optional preferred utun interface name; empty lets macOS kernel assign next available utunN."
+            },
+            "mtu": {
+              "type": "integer",
+              "minimum": 576,
+              "maximum": 9000,
+              "default": 1500
+            },
+            "ipv4_cidr": {
+              "type": "string",
+              "default": "198.18.0.1/15"
+            },
+            "ipv6_cidr": {
+              "type": "string"
+            },
+            "auto_route": {
+              "type": "boolean",
+              "default": true
+            },
+            "bypass_rfc1918": {
+              "type": "boolean",
+              "default": true
+            },
+            "bypass_cidrs": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "bind_interface": {
+              "type": "string",
+              "description": "Optional explicit physical outbound interface (e.g., en0); empty enables automatic AF_ROUTE primary uplink tracking."
+            }
+          }
+        },
+        "rpc": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "socket_path": {
+              "type": "string",
+              "default": "/tmp/flowgate-flowgated.sock"
+            },
+            "socket_mode": {
+              "type": "string",
+              "pattern": "^0[0-7]{3}$",
+              "default": "0660"
+            }
+          }
+        }
+      }
+    },
+    "DNSConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "fake_ip": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "cidr": { "type": "string", "default": "198.18.0.0/15" },
+            "pool_size": { "type": "integer", "minimum": 64, "maximum": 131000, "default": 32768 },
+            "ttl_seconds": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 60 },
+            "bypass_domains": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        },
+        "upstream_direct": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "upstream_proxy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": { "type": "string", "enum": ["tcp", "doh"], "default": "tcp" },
+            "server": { "type": "string", "default": "1.1.1.1:53" },
+            "tunnel_id": { "type": "string" }
+          }
+        },
+        "sniffing": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "tls_sni": { "type": "boolean", "default": true },
+            "quic_sni": { "type": "boolean", "default": true },
+            "http_host": { "type": "boolean", "default": true }
+          }
+        }
+      }
+    },
+    "TLSConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "server_name": { "type": "string" },
+        "insecure_skip_verify": { "type": "boolean", "default": false }
+      }
+    },
+    "Tunnel": {
+      "type": "object",
+      "required": ["id", "name", "type"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "type": {
+          "type": "string",
+          "enum": ["direct", "reject", "socks5", "socks4", "socks4a", "http", "https", "chain"]
+        },
+        "address": { "type": "string" },
+        "username": { "type": "string" },
+        "password": { "type": "string" },
+        "tls": { "$ref": "#/$defs/TLSConfig" },
+        "udp_enabled": { "type": "boolean", "default": false },
+        "quic_fast_reject": {
+          "type": "boolean",
+          "default": true,
+          "description": "Fast-reject UDP/443 when the tunnel or chain does not support UDP so clients fall back seamlessly to TCP HTTP/2."
+        },
+        "chain": {
+          "type": "array",
+          "description": "Ordered list of tunnel IDs for N-hop chained proxying (required when type is chain).",
+          "items": { "type": "string", "minLength": 1 },
+          "minItems": 2
+        },
+        "dial_timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 60000,
+          "default": 5000
+        }
+      }
+    },
+    "TunnelGroup": {
+      "type": "object",
+      "required": ["id", "name", "strategy", "members"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "strategy": {
+          "type": "string",
+          "enum": ["failover", "lowest_rtt", "consistent_hash"]
+        },
+        "members": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "minItems": 1
+        },
+        "probe_target": {
+          "type": "string",
+          "description": "TCP host:port probed periodically for lowest_rtt and failover health checks."
+        },
+        "probe_interval_sec": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 3600,
+          "default": 30
+        },
+        "fail_threshold": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 2
+        },
+        "cooldown_sec": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 30
+        }
+      }
+    },
+    "PolicyMatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "processes": {
+          "type": "array",
+          "description": "Process executable names, app bundle names (e.g. Cursor.app), or path globs.",
+          "items": { "type": "string" }
+        },
+        "include_descendants": {
+          "type": "boolean",
+          "default": true,
+          "description": "Match child/descendant processes spawned by a matched ancestor process."
+        },
+        "domains": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "domain_suffixes": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "domain_wildcards": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "cidrs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "ports": {
+          "type": "array",
+          "description": "Port numbers or inclusive ranges such as '443' or '8000-8999'.",
+          "items": { "type": "string" }
+        },
+        "protocols": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["tcp", "udp"]
+          }
+        }
+      }
+    },
+    "Policy": {
+      "type": "object",
+      "required": ["id", "name", "enabled", "match", "target"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "enabled": { "type": "boolean", "default": true },
+        "description": { "type": "string" },
+        "match": { "$ref": "#/$defs/PolicyMatch" },
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "description": "DIRECT, REJECT, a Tunnel ID, or a TunnelGroup ID."
+        }
+      }
+    }
+  }
+}
