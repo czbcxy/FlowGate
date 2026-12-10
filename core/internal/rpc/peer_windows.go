@@ -12,9 +12,12 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"flowgate.local/core/internal/config"
 )
 
 // localSystemSID is the well-known LocalSystem account SID; it plays the same
@@ -26,7 +29,62 @@ type PeerCred struct {
 	SID string
 }
 
-var procGetNamedPipeClientProcessId = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetNamedPipeClientProcessId")
+var (
+	procGetNamedPipeClientProcessId = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetNamedPipeClientProcessId")
+
+	allowedSIDMu   sync.RWMutex
+	allowedSIDList []string
+)
+
+// SetAllowedPeerSIDs sets the in-process authorized client SID list (used by
+// flowgated -service -allowed-sid <UserSID>). Every SID is strictly validated
+// to prevent SDDL injection or broad well-known group authorization.
+func SetAllowedPeerSIDs(sids []string) error {
+	cleaned := make([]string, 0, len(sids))
+	seen := make(map[string]bool, len(sids))
+	for _, raw := range sids {
+		canonical, err := config.ValidateAllowedUserSID(raw)
+		if err != nil {
+			return fmt.Errorf("rpc: invalid allowed peer SID %q: %w", raw, err)
+		}
+		if seen[canonical] {
+			continue
+		}
+		seen[canonical] = true
+		cleaned = append(cleaned, canonical)
+	}
+	allowedSIDMu.Lock()
+	allowedSIDList = cleaned
+	allowedSIDMu.Unlock()
+	return nil
+}
+
+// effectiveAllowedPeerSIDs returns the deduplicated, strictly validated union
+// of in-process allowed SIDs (SetAllowedPeerSIDs) and FLOWGATE_RPC_ALLOWED_SID
+// environment variable entries. Malformed or overly broad entries are skipped.
+func effectiveAllowedPeerSIDs() []string {
+	allowedSIDMu.RLock()
+	inProc := append([]string(nil), allowedSIDList...)
+	allowedSIDMu.RUnlock()
+
+	seen := make(map[string]bool, len(inProc)+2)
+	out := make([]string, 0, len(inProc)+2)
+	add := func(raw string) {
+		canonical, err := config.ValidateAllowedUserSID(raw)
+		if err != nil || seen[canonical] {
+			return
+		}
+		seen[canonical] = true
+		out = append(out, canonical)
+	}
+	for _, sid := range inProc {
+		add(sid)
+	}
+	for _, sid := range strings.FieldsFunc(os.Getenv("FLOWGATE_RPC_ALLOWED_SID"), isSIDSeparator) {
+		add(sid)
+	}
+	return out
+}
 
 // verifyPeerAuth verifies that the Named Pipe client belongs to the same user
 // as the FlowGate daemon (or LocalSystem, or a SID listed in
@@ -83,12 +141,12 @@ func currentUserSID() (string, error) {
 	return tu.User.Sid.String(), nil
 }
 
-// allowedPeerSID reports whether sid is explicitly authorized via the
-// FLOWGATE_RPC_ALLOWED_SID env var (comma- or semicolon-separated SID list),
-// used by the Windows service mode (M4) to admit the desktop user.
+// allowedPeerSID reports whether sid is explicitly authorized via either
+// SetAllowedPeerSIDs (-allowed-sid flag in service mode) or the
+// FLOWGATE_RPC_ALLOWED_SID env var (comma- or semicolon-separated SID list).
 func allowedPeerSID(sid string) bool {
-	for _, allowed := range strings.FieldsFunc(os.Getenv("FLOWGATE_RPC_ALLOWED_SID"), isSIDSeparator) {
-		if strings.EqualFold(strings.TrimSpace(allowed), sid) {
+	for _, allowed := range effectiveAllowedPeerSIDs() {
+		if strings.EqualFold(allowed, sid) {
 			return true
 		}
 	}

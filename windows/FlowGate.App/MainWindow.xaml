@@ -133,6 +133,14 @@
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
 
                         <StackPanel Orientation="Horizontal" Spacing="10">
+                            <ComboBox
+                                x:Name="EngineModeComboBox"
+                                Width="196"
+                                SelectedIndex="0"
+                                SelectionChanged="EngineModeComboBox_SelectionChanged">
+                                <ComboBoxItem Content="本地代理模式 (免提权)" Tag="local_gateway" />
+                                <ComboBoxItem Content="全局 TUN 模式 (Wintun)" Tag="utun_tun" />
+                            </ComboBox>
                             <Button
                                 x:Name="SwitchNodeButton"
                                 Content="换一个线路"

@@ -3,3 +3,5 @@ dist/
 .DS_Store
 macos/.build/
 macos/.swiftpm/
+wintun.dll
+wintun-*.zip
