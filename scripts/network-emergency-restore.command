@@ -11,8 +11,10 @@
 #       4) 刷新 DNS 缓存（dscacheutil + mDNSResponder）
 #
 # 特性：幂等（重复执行无害）· 断网可运行 · 仅使用 macOS 自带工具 · 全程中文提示
+# 依赖：plutil -extract 需 macOS 12+（本工具面向 macOS 14+ 的 FlowGate，无兼容负担）
 #
-# 测试/调试开关（正常使用无需设置）：
+# 测试/调试开关（正常使用无需设置；以 root 直跑时除 DRY_RUN 外一律忽略，
+# 防止同 uid 进程注入 PATH/快照/状态文件驱动提权操作）：
 #   FLOWGATE_RESTORE_DRY_RUN=1        只打印将执行的命令，不改动任何系统状态
 #   FLOWGATE_SNAPSHOT_FILE=<路径>     指定网络基线快照文件
 #   FLOWGATE_EXTRA_PATH=<目录>        附加命令搜索目录（mock 测试用）
@@ -21,6 +23,13 @@
 # =============================================================================
 
 set -u
+
+# root 直跑（sudo bash …command）时中和所有测试钩子环境变量：sudo 保留
+# TMPDIR/HOME 等用户环境，同 uid 进程可预置这些变量劫持 PATH 或注入伪造
+# 快照/路由状态文件让 root 执行任意网络操作。DRY-RUN 纯打印，予以放行。
+if [ "${EUID:-$(id -u)}" -eq 0 ] && [ "${FLOWGATE_RESTORE_DRY_RUN:-0}" != "1" ]; then
+    unset FLOWGATE_EXTRA_PATH FLOWGATE_SNAPSHOT_FILE FLOWGATE_ROUTE_STATE_DIR
+fi
 
 # 确定性 PATH：系统自带工具目录齐全，FLOWGATE_EXTRA_PATH 供测试注入 mock 命令。
 PATH="${FLOWGATE_EXTRA_PATH:+$FLOWGATE_EXTRA_PATH:}/usr/bin:/bin:/usr/sbin:/sbin:${PATH}"
@@ -55,6 +64,57 @@ run_root() {
         warn "跳过（需要管理员权限）：$*"
         return 1
     fi
+}
+
+# --- 伪造文件防护（路由状态文件 / 快照都可能由同 uid 或低权账户投放） --------
+
+# 校验 CIDR 形如 addr/plen：v4 四段点分、段值 ≤255、前缀 ≤32；
+# v6 仅十六进制与冒号、前缀 ≤128。任何其他内容不进入 route delete 参数。
+valid_cidr() {
+    case "$1" in *[!0-9A-Fa-f.:/]*) return 1 ;; esac
+    local addr="${1%%/*}" plen="${1##*/}"
+    [ "$addr" = "$1" ] && return 1   # 必须显式带前缀长度
+    case "$plen" in *[!0-9]* | '') return 1 ;; esac
+    case "$addr" in
+        *:*)
+            [ "$plen" -le 128 ]
+            ;;
+        *)
+            [ "$plen" -le 32 ] || return 1
+            [[ "$addr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+            local IFS='.' o
+            for o in $addr; do [ "$o" -le 255 ] || return 1; done
+            ;;
+    esac
+}
+
+# 接口名白名单：只认 utunN。伪造的 en0/en1 等绝不允许进入 ifconfig。
+valid_utun() { [[ "$1" =~ ^utun[0-9]+$ ]]; }
+
+# root 直跑时路由状态文件只信任 /var/run 下或 root 拥有的：
+# sudo 保留用户 TMPDIR，用户目录里同 uid 可伪造的文件一律不采信。
+route_file_trusted() {
+    [ "$EUID" -ne 0 ] && return 0
+    case "$1" in /var/run/*) return 0 ;; esac
+    [ "$(stat -f %u "$1" 2>/dev/null)" = "0" ]
+}
+
+# 跨用户快照只信任 root 或 admin 组成员拥有的文件（低权账户不可伪造）。
+snapshot_owner_trusted() {
+    local owner
+    owner="$(stat -f %Su "$1" 2>/dev/null)" || return 1
+    [ "$owner" = "root" ] && return 0
+    dsmemberutil checkmembership -U "$owner" -G admin 2>/dev/null | grep -q 'is a member'
+}
+
+# 快照 server 字段语法白名单（主机名/IP），防任意值注入 networksetup 参数位。
+valid_host_token() {
+    [[ "$1" =~ ^[A-Za-z0-9._:-]+$ ]] && [[ "$1" != -* ]]
+}
+
+# DNS 服务器字段更严：仅 IPv4/IPv6 字面量字符集。
+valid_ip_token() {
+    [[ "$1" =~ ^[0-9A-Fa-f.:]+$ ]] && [[ "$1" != -* ]]
 }
 
 printf '\n=====================================================\n'
@@ -124,12 +184,28 @@ fi
 step "2/5" "查找接管前网络基线快照（network-snapshot.json）"
 SNAPSHOT_FILE="${FLOWGATE_SNAPSHOT_FILE:-}"
 if [ -z "$SNAPSHOT_FILE" ]; then
-    # 依次尝试：当前用户目录 → 所有用户目录中取最新 → 系统级目录。
+    # 提权运行（sudo/root）时快照归属判定：sudo 下 HOME 可能仍指调用者家目录，
+    # 显式以 SUDO_USER 家目录为首选；/Users/*/ 跨用户候选只采信 root/admin
+    # 组成员拥有的文件，防止低权账户伪造快照让管理员把代理/DNS 写歪。
+    SNAP_HOME="$HOME"
+    if [ "$EUID" -eq 0 ] && [[ "${SUDO_USER:-}" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]; then
+        SNAP_HOME="$(eval "printf '%s' ~${SUDO_USER}" 2>/dev/null || printf '%s' "$HOME")"
+    fi
     CANDIDATES=""
-    [ -f "$HOME/Library/Application Support/FlowGate/network-snapshot.json" ] \
-        && CANDIDATES="$HOME/Library/Application Support/FlowGate/network-snapshot.json"
+    [ -f "$SNAP_HOME/Library/Application Support/FlowGate/network-snapshot.json" ] \
+        && CANDIDATES="$SNAP_HOME/Library/Application Support/FlowGate/network-snapshot.json"
     for f in /Users/*/Library/Application\ Support/FlowGate/network-snapshot.json; do
-        [ -f "$f" ] && CANDIDATES="$CANDIDATES
+        [ -f "$f" ] || continue
+        case "$f" in
+            "$SNAP_HOME"/*) ;;   # 首选家目录内的文件始终可信
+            *)
+                if ! snapshot_owner_trusted "$f"; then
+                    warn "忽略不可信快照（属主非 root/admin）：$f"
+                    continue
+                fi
+                ;;
+        esac
+        CANDIDATES="$CANDIDATES
 $f"
     done
     [ -f "/Library/Application Support/FlowGate/network-snapshot.json" ] \
@@ -163,6 +239,10 @@ step "3/5" "还原各网络服务的系统代理与 DNS"
 restore_proto() {
     local svc="$1" setcmd="$2" statecmd="$3" enabled="$4" server="$5" port="${6:-0}"
     if [ "$enabled" = "true" ] && [ -n "$server" ] && [ "$port" -gt 0 ] 2>/dev/null; then
+        if ! valid_host_token "$server"; then
+            warn "  服务「${svc}」$setcmd 快照 server 非法，已跳过：$server"
+            return 0
+        fi
         if run_cmd networksetup "$setcmd" "$svc" "$server" "$port" \
             && run_cmd networksetup "$statecmd" "$svc" "on"; then
             info "  服务「${svc}」$setcmd → 恢复为 $server:${port}（开）"
@@ -210,6 +290,11 @@ if [ "$USE_SNAPSHOT" = "1" ]; then
     while :; do
         svc="$(px "services.$i.name")"
         [ -z "$svc" ] && break
+        if [[ "$svc" == -* ]] || [[ "$svc" == *$'\n'* ]]; then
+            warn "快照中服务名非法（疑似参数注入），已跳过：$svc"
+            i=$((i + 1))
+            continue
+        fi
         info "还原网络服务「${svc}」："
         restore_proto "$svc" "-setwebproxy"           "-setwebproxystate"           "$(px "services.$i.http.enabled")"  "$(px "services.$i.http.server")"  "$(px "services.$i.http.port")"
         restore_proto "$svc" "-setsecurewebproxy"     "-setsecurewebproxystate"     "$(px "services.$i.https.enabled")" "$(px "services.$i.https.server")" "$(px "services.$i.https.port")"
@@ -220,7 +305,11 @@ if [ "$USE_SNAPSHOT" = "1" ]; then
         while :; do
             dns="$(px "services.$i.dns_servers.$j")"
             [ -z "$dns" ] && break
-            DNS_LIST+=("$dns")
+            if valid_ip_token "$dns"; then
+                DNS_LIST+=("$dns")
+            else
+                warn "  服务「${svc}」快照 DNS 值非法，已跳过：$dns"
+            fi
             j=$((j + 1))
         done
         if [ "${#DNS_LIST[@]}" -gt 0 ]; then
@@ -270,13 +359,21 @@ fi
 # -----------------------------------------------------------------------------
 step "4/5" "清理 FlowGate 残留路由与 utun 痕迹"
 
-# 4a) 引擎路由状态文件（flowgate-routes*.json）逐条删除
+# 4a) 引擎路由状态文件（flowgate-routes*.json）逐条删除。
+# root 直跑时只采信 /var/run 或 root 拥有的文件——sudo 保留用户 TMPDIR，
+# 同 uid 可伪造文件驱动 root 的 route/ifconfig。
 ROUTE_FILES=""
 for d in /var/run "${TMPDIR:-/tmp}" ${FLOWGATE_ROUTE_STATE_DIR:-}; do
     [ -d "$d" ] || continue
     for f in "$d"/flowgate-routes*.json; do
-        [ -f "$f" ] && ROUTE_FILES="$ROUTE_FILES
+        if [ -f "$f" ]; then
+            if route_file_trusted "$f"; then
+                ROUTE_FILES="$ROUTE_FILES
 $f"
+            else
+                warn "忽略不可信的路由状态文件（非 /var/run 且非 root 所有）：$f"
+            fi
+        fi
     done
 done
 
@@ -290,6 +387,11 @@ if [ -n "$ROUTE_FILES" ]; then
             cidr="$(plutil -extract "routes.$k.cidr" raw -o - "$rf" 2>/dev/null || true)"
             [ -z "$cidr" ] && break
             fam="$(plutil -extract "routes.$k.family" raw -o - "$rf" 2>/dev/null || true)"
+            if ! valid_cidr "$cidr"; then
+                warn "  状态文件含非法 CIDR，已跳过：$cidr"
+                k=$((k + 1))
+                continue
+            fi
             if [ "$fam" = "-inet6" ]; then
                 if run_root route -n delete -inet6 -net "$cidr" 2>/dev/null; then
                     [ "$DRY_RUN" = "1" ] || info "  已删除路由 (inet6)：$cidr"
@@ -336,6 +438,10 @@ done
 if [ -n "$UTUN_IFS" ]; then
     echo "$UTUN_IFS" | while IFS= read -r uif; do
         [ -z "$uif" ] && continue
+        if ! valid_utun "$uif"; then
+            warn "  状态文件含非法接口名，已跳过：$uif"
+            continue
+        fi
         if run_root ifconfig "$uif" down 2>/dev/null; then
             [ "$DRY_RUN" = "1" ] || info "  已将接口 $uif 置为 down"
         else

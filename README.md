@@ -61,7 +61,7 @@ FlowGate 的系统代理或 TUN 接管万一异常导致断网、App 无法正�
 3. 按引擎路由状态文件（`flowgate-routes*.json`）逐条删除残留路由，并兜底清理 `0.0.0.0/1`、`128.0.0.0/1`、`::/1`、`8000::/1` 劫持项与残留 utun；
 4. 执行 `dscacheutil -flushcache` 与 `killall -HUP mDNSResponder` 刷新 DNS 缓存。
 
-完成后脚本会提示验证方式：`ping -c 3 223.5.5.5`（连通性）、`ping -c 3 www.baidu.com`（DNS 解析）、浏览器打开网页。脚本只依赖 macOS 自带工具（networksetup/route/plutil/launchctl），断网环境下可正常运行；部分步骤需要管理员权限（终端中输一次密码或 App 内弹窗授权）。改动面与快照格式详见 `docs/emergency-restore.md`。
+完成后脚本会提示验证方式：`ping -c 3 223.5.5.5`（连通性）、`ping -c 3 www.baidu.com`（DNS 解析）、浏览器打开网页。脚本只依赖 macOS 自带工具（networksetup/route/plutil/launchctl，`plutil -extract` 需 macOS 12+），断网环境下可正常运行；部分步骤需要管理员权限（终端中输一次密码或 App 内弹窗授权）。改动面与快照格式详见 `docs/emergency-restore.md`。
 
 ---
 

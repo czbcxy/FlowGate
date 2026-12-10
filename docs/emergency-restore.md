@@ -61,7 +61,9 @@
 3. **清路由/utun**：按 `flowgate-routes*.json` 逐条 `route -n delete`，并兜底删除四个 split-mask 劫持项；对状态文件记录的 utun 接口执行 `ifconfig down/destroy`（正常情况 utun 已随进程退出被内核销毁）；
 4. **刷 DNS 缓存**：`dscacheutil -flushcache` + `killall -HUP mDNSResponder`（容忍其不存在）。
 
-设计约束：幂等（每步容忍"已恢复"状态）、断网可运行、只用 macOS 自带工具（networksetup/route/ifconfig/plutil/launchctl/dscacheutil/killall）、全程中文输出、结尾附验证方式。需要 root 的步骤通过 `sudo` 逐项提权：双击运行时先在终端 `sudo -v` 预取凭据；授权失败则降级跳过并继续，绝不中断。
+设计约束：幂等（每步容忍"已恢复"状态）、断网可运行、只用 macOS 自带工具（networksetup/route/ifconfig/plutil/launchctl/dscacheutil/killall）、全程中文输出、结尾附验证方式。`plutil -extract` 需 macOS 12+（本工具面向 macOS 14+）。需要 root 的步骤通过 `sudo` 逐项提权：双击运行时先在终端 `sudo -v` 预取凭据；授权失败则降级跳过并继续，绝不中断。
+
+防伪造约束：以 root 直跑（`sudo bash`）时路由状态文件只采信 `/var/run` 下或 root 拥有的（用户 `$TMPDIR` 文件一律忽略），状态文件中的 `interface` 强制 `^utun[0-9]+$`、`cidr` 强制合法 v4/v6 前缀；跨用户快照只采信 root/admin 组成员拥有的文件，快照中的服务名/server/DNS 值经语法白名单校验后才进入 `networksetup` 参数；root 直跑时 `FLOWGATE_EXTRA_PATH`/`FLOWGATE_SNAPSHOT_FILE`/`FLOWGATE_ROUTE_STATE_DIR` 测试钩子一律忽略（仅 DRY-RUN 放行）。
 
 ## 四、测试方式（不会对真实机器做任何网络改动）
 

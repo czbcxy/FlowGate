@@ -9,6 +9,8 @@
 #   4. 路由状态文件清理：伪造 flowgate-routes.json，验证逐条路由删除
 #   5. 无快照保守路径：只关闭指向 127.* 的本机代理，不碰用户自有代理
 #   6. 幂等：连续执行两次均成功
+#   7. 伪造路由状态文件：非法接口名/CIDR 拒绝执行
+#   8. 伪造快照字段：非法 server/DNS/服务名不进入参数
 #
 # 用法：bash scripts/test-network-emergency-restore.sh
 # =============================================================================
@@ -31,10 +33,10 @@ say()  { printf '%s\n' "$1"; }
 ok()   { PASS=$((PASS + 1)); say "  ✅ $1"; }
 fail() { FAIL=$((FAIL + 1)); say "  ❌ $1"; }
 check_contains() { # $1=描述 $2=期望子串 $3=文件
-    if grep -qF "$2" "$3"; then ok "$1"; else fail "$1 — 未找到：$2（日志：$(cat "$3" | head -20 | tr '\n' '|')）"; fi
+    if grep -qF -- "$2" "$3"; then ok "$1"; else fail "$1 — 未找到：$2（日志：$(cat "$3" | head -20 | tr '\n' '|')）"; fi
 }
 check_absent() {
-    if grep -qF "$2" "$3"; then fail "$1 — 不应出现：$2"; else ok "$1"; fi
+    if grep -qF -- "$2" "$3"; then fail "$1 — 不应出现：$2"; else ok "$1"; fi
 }
 
 # -----------------------------------------------------------------------------
@@ -91,7 +93,7 @@ run_restore() {
 # -----------------------------------------------------------------------------
 # 1. 语法检查
 # -----------------------------------------------------------------------------
-say "==> [1/6] bash -n 语法检查"
+say "==> [1/8] bash -n 语法检查"
 if bash -n "$TARGET"; then ok "bash -n 通过"; else fail "bash -n 失败"; fi
 if shellcheck "$TARGET" 2>/dev/null; then ok "shellcheck 通过"; else
     if command -v shellcheck >/dev/null; then fail "shellcheck 有告警"; else ok "未安装 shellcheck，跳过"; fi
@@ -100,7 +102,7 @@ fi
 # -----------------------------------------------------------------------------
 # 2. DRY-RUN：不执行任何外部命令
 # -----------------------------------------------------------------------------
-say "==> [2/6] DRY-RUN 干跑验证"
+say "==> [2/8] DRY-RUN 干跑验证"
 : > "$MOCK_LOG"
 run_restore FLOWGATE_RESTORE_DRY_RUN=1
 check_contains "干跑打印恢复步骤" "【3/5】" "${WORKDIR}/out.txt"
@@ -110,7 +112,7 @@ if [ -s "$MOCK_LOG" ]; then fail "DRY-RUN 不应调用任何外部命令：$(cat
 # -----------------------------------------------------------------------------
 # 3. 模拟快照还原
 # -----------------------------------------------------------------------------
-say "==> [3/6] 模拟快照还原"
+say "==> [3/8] 模拟快照还原"
 cat > "${WORKDIR}/snapshot.json" <<'EOF'
 {
   "version": 1,
@@ -155,7 +157,7 @@ check_contains "mDNSResponder 容错" "mDNSResponder" "${WORKDIR}/out.txt"
 # -----------------------------------------------------------------------------
 # 4. 路由状态文件清理
 # -----------------------------------------------------------------------------
-say "==> [4/6] 路由状态文件清理"
+say "==> [4/8] 路由状态文件清理"
 mkdir -p "${WORKDIR}/rt"
 cat > "${WORKDIR}/rt/flowgate-routes.json" <<'EOF'
 {
@@ -182,7 +184,7 @@ check_contains "残留 utun 接口 down" "ifconfig utun9 down" "$MOCK_LOG"
 # -----------------------------------------------------------------------------
 # 5. 无快照保守路径：只关本机代理，不动 CorpNet 公司代理
 # -----------------------------------------------------------------------------
-say "==> [5/6] 无快照保守还原"
+say "==> [5/8] 无快照保守还原"
 : > "$MOCK_LOG"
 run_restore FLOWGATE_SNAPSHOT_FILE="${WORKDIR}/nonexistent.json"
 check_contains "提示未找到快照" "未找到基线快照" "${WORKDIR}/out.txt"
@@ -195,7 +197,7 @@ check_contains "提示存在非本机代理" "非 FlowGate 设置" "${WORKDIR}/o
 # -----------------------------------------------------------------------------
 # 6. 幂等：连续两次执行均成功
 # -----------------------------------------------------------------------------
-say "==> [6/6] 幂等验证（连续执行两次）"
+say "==> [6/8] 幂等验证（连续执行两次）"
 : > "$MOCK_LOG"
 if run_restore FLOWGATE_SNAPSHOT_FILE="${WORKDIR}/snapshot.json" \
    && run_restore FLOWGATE_SNAPSHOT_FILE="${WORKDIR}/snapshot.json"; then
@@ -204,6 +206,72 @@ else
     fail "重复执行失败"
 fi
 check_contains "第二次执行正常结束" "紧急恢复流程执行完毕" "${WORKDIR}/out.txt"
+
+# -----------------------------------------------------------------------------
+# 7. 伪造路由状态文件：非法接口名与非法 CIDR 一律拒绝（伪造文件被拒绝路径）
+# -----------------------------------------------------------------------------
+say "==> [7/8] 伪造路由状态文件拒绝执行"
+cat > "${WORKDIR}/rt/flowgate-routes-evil.json" <<'EOF'
+{
+  "interface": "en0",
+  "routes": [
+    {"family": "-inet",  "cidr": "garbage-not-cidr"},
+    {"family": "-inet",  "cidr": "10.0.0.0/33"},
+    {"family": "-inet",  "cidr": "999.1.1.1/8"},
+    {"family": "-inet",  "cidr": "8.8.8.8"},
+    {"family": "-inet6", "cidr": "fe80::/10"}
+  ]
+}
+EOF
+: > "$MOCK_LOG"
+run_restore FLOWGATE_SNAPSHOT_FILE="${WORKDIR}/snapshot.json" FLOWGATE_ROUTE_STATE_DIR="${WORKDIR}/rt"
+check_absent   "伪造接口 en0 不被 down"      "ifconfig en0"                         "$MOCK_LOG"
+check_absent   "伪造接口 en0 不被 destroy"   "en0 destroy"                         "$MOCK_LOG"
+check_contains "非法接口名有中文告警"        "非法接口名"                          "${WORKDIR}/out.txt"
+check_absent   "非 CIDR 值不执行删除"        "route -n delete -net garbage-not-cidr" "$MOCK_LOG"
+check_absent   "越界 v4 前缀不执行"          "route -n delete -net 10.0.0.0/33"      "$MOCK_LOG"
+check_absent   "越界 v4 段值不执行"          "route -n delete -net 999.1.1.1/8"      "$MOCK_LOG"
+check_absent   "缺前缀地址不执行"            "route -n delete -net 8.8.8.8"          "$MOCK_LOG"
+check_contains "非法 CIDR 有中文告警"        "非法 CIDR"                           "${WORKDIR}/out.txt"
+check_contains "同文件合法 inet6 仍被删"     "route -n delete -inet6 -net fe80::/10" "$MOCK_LOG"
+check_contains "合法 utun 接口仍被处理"      "ifconfig utun9 down"                  "$MOCK_LOG"
+
+# -----------------------------------------------------------------------------
+# 8. 伪造快照字段白名单：非法 server/DNS/服务名不进入 networksetup 参数位
+# -----------------------------------------------------------------------------
+say "==> [8/8] 伪造快照字段白名单校验"
+cat > "${WORKDIR}/snapshot-evil.json" <<'EOF'
+{
+  "version": 1,
+  "created_at": "2026-12-10T09:00:00Z",
+  "services": [
+    {
+      "name": "Wi-Fi",
+      "http":  {"enabled": true,  "server": "$(touch /tmp/fg-evil)", "port": 8080},
+      "https": {"enabled": true,  "server": "-setdnsservers",        "port": 8080},
+      "socks": {"enabled": false, "server": "",                      "port": 0},
+      "dns_servers": ["1.2.3.4", "bogus dns", "-v"]
+    },
+    {
+      "name": "-getwebproxy",
+      "http":  {"enabled": true, "server": "9.9.9.9", "port": 1},
+      "https": {"enabled": false, "server": "",       "port": 0},
+      "socks": {"enabled": false, "server": "",       "port": 0},
+      "dns_servers": []
+    }
+  ]
+}
+EOF
+: > "$MOCK_LOG"
+run_restore FLOWGATE_SNAPSHOT_FILE="${WORKDIR}/snapshot-evil.json"
+check_absent   "shell 片段 server 不进入参数" '$(touch /tmp/fg-evil)'        "$MOCK_LOG"
+check_absent   "横线前缀 server 不进入参数"  "-setsecurewebproxy Wi-Fi -setdnsservers" "$MOCK_LOG"
+check_contains "非法 server 有中文告警"      "server 非法"                   "${WORKDIR}/out.txt"
+check_contains "合法 DNS 值保留"             "setdnsservers Wi-Fi 1.2.3.4"   "$MOCK_LOG"
+check_absent   "带空格 DNS 不进入参数"       "bogus dns"                     "$MOCK_LOG"
+check_absent   "横线前缀 DNS 不进入参数"     "Wi-Fi 1.2.3.4 -v"              "$MOCK_LOG"
+check_absent   "伪造服务名不作参数"          "-getwebproxy"                  "$MOCK_LOG"
+check_contains "非法服务名有中文告警"        "服务名非法"                    "${WORKDIR}/out.txt"
 
 # -----------------------------------------------------------------------------
 say ""
