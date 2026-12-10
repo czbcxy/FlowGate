@@ -111,6 +111,7 @@ struct SubscriptionsView: View {
                         if ok {
                             importInput = ""
                             customName = ""
+                            setAsDefaultOnImport = true
                             if let newest = viewModel.config.subscriptions?.last {
                                 expandedSubscriptionIDs.insert(newest.id)
                             }
