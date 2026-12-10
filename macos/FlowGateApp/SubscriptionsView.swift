@@ -74,6 +74,19 @@ struct SubscriptionsView: View {
                     .font(.headline)
                 Spacer()
                 Button {
+                    if let file = viewModel.pickSubscriptionNodeFile() {
+                        importInput = file.text
+                        if customName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            customName = file.suggestedName
+                        }
+                    }
+                } label: {
+                    Label("从文件导入", systemImage: "doc.badge.plus")
+                }
+                .buttonStyle(.bordered)
+                .disabled(!viewModel.isEngineConnected)
+                .help("选择 .yaml / .yml / .txt / .list 节点配置文件，内容将填入下方文本框")
+                Button {
                     Task { await viewModel.probeLocalProxies() }
                 } label: {
                     if viewModel.isProbingLocalProxies {
@@ -92,7 +105,7 @@ struct SubscriptionsView: View {
 
             HStack(alignment: .top, spacing: 10) {
                 TextField(
-                    "粘贴订阅链接（https://...）或节点分享链接（ss:// / vless:// / trojan:// / vmess:// / socks5://）",
+                    "粘贴订阅链接或节点分享链接，或点右上角「从文件导入」选择 .yaml/.txt 配置文件",
                     text: $importInput,
                     axis: .vertical
                 )
@@ -285,7 +298,7 @@ struct SubscriptionsView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("尚未导入任何订阅服务")
                         .font(.callout.weight(.medium))
-                    Text("在上方粘贴订阅链接（支持 Base64 URI 与 YAML proxies: 格式），即可自动导入全部 Shadowsocks / Trojan / VLESS / VMess 节点并生成「订阅优选」最低延迟通道组。")
+                    Text("在上方粘贴订阅链接（支持 Base64 URI 与 YAML proxies: 格式），或点击「从文件导入」选择 .yaml/.txt 配置文件，即可自动导入全部 Shadowsocks / Trojan / VLESS / VMess 节点并生成「订阅优选」最低延迟通道组。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

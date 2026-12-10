@@ -7,7 +7,7 @@
 ## 为什么选择 FlowGate（六大原创体验升级）
 
 1. **订阅链接一键导入与主流协议洁净室直连**：
-   粘贴远程订阅链接或节点分享文本即可自动识别 **Base64 URI 列表**与 **YAML 配置文件（`proxies:`）**，自动解析 `subscription-userinfo` 流量统计与到期时间，以原生卡片呈现已用/总流量进度条、到期倒计时与节点总数，自动生成 `订阅优选 (<订阅名>)` 最低延迟通道组；同时提供「从本地代理端口导入」一键探测本机常见代理端口（`7890`/`7897`/`1080`/`10808` 等）并快速接入。
+   粘贴远程订阅链接或节点分享文本、或点击「从文件导入」选择 `.yaml`/`.yml`/`.txt`/`.list` 配置文件，即可自动识别 **Base64 URI 列表**与 **YAML 配置文件（`proxies:`）**，自动解析 `subscription-userinfo` 流量统计与到期时间，以原生卡片呈现已用/总流量进度条、到期倒计时与节点总数，自动生成 `订阅优选 (<订阅名>)` 最低延迟通道组；同时提供「从本地代理端口导入」一键探测本机常见代理端口（`7890`/`7897`/`1080`/`10808` 等）并快速接入。
    核心洁净室原生支持 **Shadowsocks（AEAD：`aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305`，TCP + UDP）**、**Trojan（TLS 1.3 + WebSocket + UDP）**、**VLESS（UUID 二进制头 + TLS / WebSocket）** 与 **VMess（AEAD `aes-128-gcm` / `chacha20-poly1305` + TLS / WebSocket）**，全部经由物理网卡 `SocketBinder` 防环路直连；遇到暂未内置的协议（如 `hysteria2`/`tuic`）会清晰标注原因而非崩溃或静默丢弃。
 2. **祖先进程树匹配（Ancestor Process Tree）**：
    在 macOS 上通过内核 `libproc` 实时回溯 `pbi_ppid` 祖先链。只需选中 `iTerm.app`、`Terminal.app`、`Cursor.app` 或浏览器，勾选「同时匹配子进程（祖先树）」，即可自动覆盖终端派生的 `git`、`ssh`、`go`、`npm`、`python` 以及 Electron/Chromium 渲染进程，告别逐个手填子进程名的繁琐操作。

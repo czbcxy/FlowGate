@@ -3,6 +3,7 @@ import Combine
 import FlowGateCore
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     case overview
@@ -829,6 +830,29 @@ public final class FlowGateViewModel: ObservableObject {
                 showBanner(.error, "导出配置失败：\(error.localizedDescription)")
             }
         }
+    }
+
+    /// Opens an NSOpenPanel for a subscription node file (.yaml/.yml/.txt/.list)
+    /// and returns its text plus the filename stem as a suggested name. The text
+    /// is imported via the same raw-text pipeline as pasted input.
+    public func pickSubscriptionNodeFile() -> (suggestedName: String, text: String)? {
+        let panel = NSOpenPanel()
+        panel.title = "导入订阅或节点配置文件"
+        panel.message = "支持 YAML 配置文件（proxies:）与 Base64/URI 节点列表（.yaml .yml .txt .list）"
+        panel.allowedContentTypes = [.yaml, .plainText] + [
+            UTType(filenameExtension: "yml"),
+            UTType(filenameExtension: "list"),
+        ].compactMap { $0 }
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        var usedEncoding: String.Encoding = .utf8
+        guard let text = try? String(contentsOf: url, usedEncoding: &usedEncoding),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            showBanner(.error, "无法读取文件 \(url.lastPathComponent)（需为非空的文本文件）。")
+            return nil
+        }
+        return (url.deletingPathExtension().lastPathComponent, text)
     }
 
     public func importConfigFromFile() async {
