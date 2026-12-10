@@ -54,7 +54,7 @@ foreach ($dll in @($amd64Dll, $arm64Dll)) {
         throw "Authenticode signature invalid for $dll (Status=$($sig.Status), Message=$($sig.StatusMessage))"
     }
     if ($subject -notlike '*WireGuard LLC*') {
-        throw "Unexpected Authenticode signer for $dll: $subject (expected WireGuard LLC)"
+        throw "Unexpected Authenticode signer for ${dll}: $subject (expected WireGuard LLC)"
     }
 }
 
