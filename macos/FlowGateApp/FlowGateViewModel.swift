@@ -365,11 +365,37 @@ public final class FlowGateViewModel: ObservableObject {
     /// takeover (no managed system proxy, no live utun stack) so the snapshot always
     /// reflects the machine's own network state rather than FlowGate's injected one.
     private func refreshBaselineSnapshotIfUnmanaged() {
-        let tunActive = status.running && status.mode == .utunTun
         try? snapshotManager.refreshBaselineIfUnmanaged(
             isSystemProxyManaged: proxyManager.isSystemProxyManaged || proxyManager.hasPendingCrashRecoveryBackup,
-            isTunActive: tunActive
+            isTunActive: isTunLikelyActive()
         )
+    }
+
+    /// Beyond the cached `status`: probes live signals so a stale VM status can
+    /// never mask an active utun takeover. Helper socket presence alone is not
+    /// enough (the daemon may run in local-gateway mode), and utun interfaces
+    /// alone are not enough (iCloud Private Relay and other VPNs keep their
+    /// own utuns alive) — both live signals together point at our TUN stack.
+    private func isTunLikelyActive() -> Bool {
+        if status.running && status.mode == .utunTun {
+            return true
+        }
+        return FileManager.default.fileExists(atPath: PrivilegedHelperManager.defaultHelperSocketPath)
+            && anyLiveUtunInterface()
+    }
+
+    private func anyLiveUtunInterface() -> Bool {
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0, let first = addrs else { return false }
+        defer { freeifaddrs(addrs) }
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let iface = cur {
+            if String(cString: iface.pointee.ifa_name).hasPrefix("utun") {
+                return true
+            }
+            cur = iface.pointee.ifa_next
+        }
+        return false
     }
 
     // MARK: - Emergency Network Restore (断网自救)

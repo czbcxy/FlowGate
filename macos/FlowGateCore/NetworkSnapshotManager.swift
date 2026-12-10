@@ -111,18 +111,10 @@ public final class NetworkSnapshotManager: @unchecked Sendable {
         FileManager.default.fileExists(atPath: snapshotURL.path)
     }
 
-    /// Captures the current network baseline and atomically replaces the snapshot file.
-    /// Call ONLY while FlowGate holds no takeover (no managed system proxy, no active utun),
-    /// otherwise the snapshot would record FlowGate's own injected state.
-    @discardableResult
-    public func captureBaseline() throws -> NetworkBaselineSnapshot {
-        lock.lock()
-        defer { lock.unlock() }
-        return try captureBaselineLocked()
-    }
-
     /// Refreshes the baseline snapshot only while no FlowGate takeover is active;
     /// a no-op when the system proxy is managed or the utun stack is running.
+    /// This is the ONLY public capture path: the unmanaged guard lives here so
+    /// no caller can ever snapshot FlowGate's own injected state by bypassing it.
     public func refreshBaselineIfUnmanaged(isSystemProxyManaged: Bool, isTunActive: Bool) throws {
         lock.lock()
         defer { lock.unlock() }

@@ -479,7 +479,11 @@ final class FlowGateUnitTests: XCTestCase {
         let snapshotURL = tempDir.appendingPathComponent("network-snapshot.json")
         let mgr = NetworkSnapshotManager(runner: BaselineMockRunner(), snapshotURL: snapshotURL)
 
-        let snap = try mgr.captureBaseline()
+        try mgr.refreshBaselineIfUnmanaged(isSystemProxyManaged: false, isTunActive: false)
+        let snap = try FlowGateJSON.makeDecoder().decode(
+            NetworkBaselineSnapshot.self,
+            from: Data(contentsOf: snapshotURL)
+        )
         XCTAssertEqual(snap.version, 1)
         XCTAssertEqual(snap.services.map(\.name), ["Wi-Fi", "Ethernet"])
         XCTAssertEqual(snap.services[0].http.server, "10.0.0.2")
