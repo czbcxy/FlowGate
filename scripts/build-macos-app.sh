@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+DIST_DIR="${REPO_ROOT}/dist"
+APP_BUNDLE="${DIST_DIR}/FlowGate.app"
+CONTENTS_DIR="${APP_BUNDLE}/Contents"
+MACOS_DIR="${CONTENTS_DIR}/MacOS"
+RESOURCES_DIR="${CONTENTS_DIR}/Resources"
+ICNS_PATH="${REPO_ROOT}/macos/Resources/AppIcon.icns"
+
+mkdir -p "${DIST_DIR}"
+
+echo "==> [1/6] Generating original geometric prism AppIcon.icns..."
+swift "${SCRIPT_DIR}/generate-app-icon.swift" "${ICNS_PATH}"
+
+echo "==> [2/6] Building Release Go core daemon (dist/flowgated)..."
+(
+  cd "${REPO_ROOT}/core"
+  go build -trimpath -ldflags="-s -w" -o "${DIST_DIR}/flowgated" ./cmd/flowgated
+)
+
+echo "==> [3/6] Building Release SwiftUI desktop app (FlowGateApp)..."
+swift build -c release --package-path "${REPO_ROOT}/macos" --product FlowGateApp
+SWIFT_BIN_DIR="$(swift build -c release --package-path "${REPO_ROOT}/macos" --show-bin-path)"
+SWIFT_APP_BIN="${SWIFT_BIN_DIR}/FlowGateApp"
+
+if [[ ! -x "${SWIFT_APP_BIN}" ]]; then
+  echo "error: expected release binary at ${SWIFT_APP_BIN}" >&2
+  exit 1
+fi
+
+echo "==> [4/6] Assembling dist/FlowGate.app bundle..."
+rm -rf "${APP_BUNDLE}"
+mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
+
+cp "${SWIFT_APP_BIN}" "${MACOS_DIR}/FlowGate"
+cp "${DIST_DIR}/flowgated" "${MACOS_DIR}/flowgated"
+chmod 755 "${MACOS_DIR}/FlowGate" "${MACOS_DIR}/flowgated"
+cp "${ICNS_PATH}" "${RESOURCES_DIR}/AppIcon.icns"
+
+cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleDisplayName</key>
+    <string>FlowGate</string>
+    <key>CFBundleExecutable</key>
+    <string>FlowGate</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.flowgate.desktop</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>FlowGate</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.2.0</string>
+    <key>CFBundleVersion</key>
+    <string>2</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.developer-tools</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>FlowGate 需要访问本地网络接口与本地代理通道，用于规则分流、内网直连检测与连通性诊断。</string>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+</dict>
+</plist>
+PLIST
+
+echo "==> [5/6] Validating Info.plist..."
+plutil -lint "${CONTENTS_DIR}/Info.plist"
+
+echo "==> [6/6] Ad-hoc code signing and verifying FlowGate.app..."
+codesign --force --sign - "${MACOS_DIR}/flowgated"
+codesign --force --deep --sign - "${APP_BUNDLE}"
+codesign --verify --deep --strict --verbose=2 "${APP_BUNDLE}"
+
+echo "==> Done! Bundle ready at ${APP_BUNDLE}"
+ls -lh "${MACOS_DIR}/FlowGate" "${MACOS_DIR}/flowgated" "${RESOURCES_DIR}/AppIcon.icns"

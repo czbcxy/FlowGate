@@ -1,3 +1,5 @@
 dist/
 *.sock
 .DS_Store
+macos/.build/
+macos/.swiftpm/

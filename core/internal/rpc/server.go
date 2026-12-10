@@ -85,6 +85,13 @@ func (s *Server) Start() error {
 		_ = os.Remove(s.socketPath)
 		return fmt.Errorf("rpc: chmod %s %o: %w", s.socketPath, s.socketMode, err)
 	}
+	if os.Geteuid() == 0 {
+		if rawUID := os.Getenv("FLOWGATE_RPC_ALLOWED_UID"); rawUID != "" {
+			if uid, err := strconv.Atoi(rawUID); err == nil && uid > 0 {
+				_ = os.Chown(s.socketPath, uid, -1)
+			}
+		}
+	}
 
 	s.mu.Lock()
 	s.ln = ln

@@ -1,0 +1,300 @@
+import AppKit
+import FlowGateCore
+import Foundation
+import XCTest
+
+final class FlowGateUnitTests: XCTestCase {
+    // MARK: - Config Serialization & Schema Boundaries
+
+    func testConfigJSONRoundTripAndStrictSchemaFields() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("fg-unit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = FlowGateConfigStore(configURL: tempDir.appendingPathComponent("config.json"))
+        var cfg = FlowGateConfig.defaultConfig(socketPath: "/tmp/fg-unit.sock")
+        cfg.profileName = "Clean Room Unit Profile"
+        cfg.tunnels = [
+            TunnelConfig(
+                id: "hop-1",
+                name: "Entry SOCKS5",
+                type: .socks5,
+                address: "127.0.0.1:1080",
+                udpEnabled: true,
+                quicFastReject: false
+            ),
+            TunnelConfig(
+                id: "hop-2",
+                name: "Exit HTTPS",
+                type: .https,
+                address: "proxy.example.com:8443",
+                tls: TLSConfig(enabled: true, serverName: "proxy.example.com", insecureSkipVerify: false),
+                udpEnabled: false,
+                quicFastReject: true
+            ),
+            TunnelConfig(
+                id: "chain-1",
+                name: "Two Hop Chain",
+                type: .chain,
+                chain: ["hop-1", "hop-2"]
+            ),
+        ]
+        cfg.tunnelGroups = [
+            TunnelGroupConfig(
+                id: "grp-1",
+                name: "Auto Group",
+                strategy: .consistentHash,
+                members: ["hop-1", "hop-2"]
+            ),
+        ]
+        cfg.policies = [
+            PolicyConfig(
+                id: "p1",
+                name: "Dev Terminal",
+                enabled: true,
+                match: PolicyMatchConfig(
+                    processes: ["iTerm.app", "Terminal.app"],
+                    includeDescendants: true,
+                    domainSuffixes: ["github.com"],
+                    ports: ["443", "8000-8999"],
+                    protocols: ["tcp"]
+                ),
+                target: "grp-1"
+            ),
+        ]
+        cfg.defaultTarget = "DIRECT"
+
+        try store.save(cfg)
+        let loaded = store.loadOrDefault()
+        XCTAssertEqual(loaded, cfg)
+
+        // Ensure unsupported schema versions are rejected cleanly.
+        var bad = cfg
+        bad.schemaVersion = "2.0"
+        XCTAssertThrowsError(try store.validate(bad))
+
+        // Ensure empty default_target is rejected.
+        var emptyTarget = cfg
+        emptyTarget.defaultTarget = "   "
+        XCTAssertThrowsError(try store.validate(emptyTarget))
+    }
+
+    func testRFC3339NanoDateParsing() {
+        XCTAssertNotNil(FlowGateJSON.parseRFC3339Date("2026-12-10T14:11:26Z"))
+        XCTAssertNotNil(FlowGateJSON.parseRFC3339Date("2026-12-10T14:11:26.123456+08:00"))
+        XCTAssertNotNil(FlowGateJSON.parseRFC3339Date("2026-12-10T14:11:26.123456789+08:00"))
+        XCTAssertNotNil(FlowGateJSON.parseRFC3339Date("0001-01-01T00:00:00Z"))
+    }
+
+    // MARK: - App Icon Renderer Verification
+
+    func testAppIconRendererProducesValidNonBlankMultiResolutionImages() throws {
+        for px in [32, 128, 512, 1024] {
+            let cg = AppIconRenderer.renderCGImage(pixelSize: px)
+            XCTAssertNotNil(cg, "Failed to render CGImage at \(px)px")
+            XCTAssertEqual(cg?.width, px)
+            XCTAssertEqual(cg?.height, px)
+        }
+
+        let png = try XCTUnwrap(AppIconRenderer.pngData(pixelSize: 256))
+        XCTAssertGreaterThan(png.count, 2000, "Rendered PNG should contain rich visual detail")
+        // Verify PNG magic signature
+        XCTAssertEqual(Array(png.prefix(8)), [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+        let nsImg = AppIconRenderer.makeNSImage(size: 128)
+        XCTAssertEqual(nsImg.size.width, 128)
+        XCTAssertEqual(nsImg.size.height, 128)
+    }
+
+    // MARK: - SystemProxyManager Enable & Atomic Rollback
+
+    func testSystemProxyManagerCapturesEnablesAndRestoresAtomically() throws {
+        let mock = MockShellRunner()
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("fg-proxy-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let backupURL = tempDir.appendingPathComponent("backup.json")
+        let mgr = SystemProxyManager(runner: mock, backupURL: backupURL)
+
+        XCTAssertFalse(mgr.isSystemProxyManaged)
+        try mgr.enableLocalGatewayProxy(host: "127.0.0.1", port: 7890)
+        XCTAssertTrue(mgr.isSystemProxyManaged)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backupURL.path))
+
+        // Verify Wi-Fi received HTTP, HTTPS, and SOCKS set + on commands, while disabled service was skipped.
+        let calls = mock.recordedCalls
+        XCTAssertTrue(calls.contains(["-setwebproxy", "Wi-Fi", "127.0.0.1", "7890"]))
+        XCTAssertTrue(calls.contains(["-setsecurewebproxy", "Wi-Fi", "127.0.0.1", "7890"]))
+        XCTAssertTrue(calls.contains(["-setsocksfirewallproxy", "Wi-Fi", "127.0.0.1", "7890"]))
+        XCTAssertFalse(calls.contains(where: { $0.contains("Thunderbolt Bridge") }))
+
+        // Restore original proxies: HTTP had pre-existing corp proxy 10.0.0.2:8080 (on), HTTPS & SOCKS were off.
+        mock.clearRecordedCalls()
+        try mgr.restoreOriginalProxies()
+        XCTAssertFalse(mgr.isSystemProxyManaged)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupURL.path))
+
+        let restoreCalls = mock.recordedCalls
+        XCTAssertTrue(restoreCalls.contains(["-setwebproxy", "Wi-Fi", "10.0.0.2", "8080"]))
+        XCTAssertTrue(restoreCalls.contains(["-setwebproxystate", "Wi-Fi", "on"]))
+        XCTAssertTrue(restoreCalls.contains(["-setsecurewebproxystate", "Wi-Fi", "off"]))
+        XCTAssertTrue(restoreCalls.contains(["-setsocksfirewallproxystate", "Wi-Fi", "off"]))
+    }
+
+    func testParseHostPortBoundaries() {
+        XCTAssertEqual(SystemProxyManager.parseHostPort("127.0.0.1:7890")?.host, "127.0.0.1")
+        XCTAssertEqual(SystemProxyManager.parseHostPort("127.0.0.1:7890")?.port, 7890)
+        XCTAssertEqual(SystemProxyManager.parseHostPort("0.0.0.0:7890")?.host, "127.0.0.1")
+        XCTAssertNil(SystemProxyManager.parseHostPort("127.0.0.1:99999"))
+        XCTAssertNil(SystemProxyManager.parseHostPort("invalid"))
+    }
+
+    // MARK: - PrivilegedHelperManager Plist & Script Generation
+
+    func testPrivilegedHelperPlistValidAndCommandsSafe() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("fg-helper-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let helperMgr = PrivilegedHelperManager(
+            helperBinaryPath: tempDir.appendingPathComponent("local.flowgate.daemon").path,
+            launchDaemonPlistPath: tempDir.appendingPathComponent("local.flowgate.daemon.plist").path,
+            helperSocketPath: tempDir.appendingPathComponent("flowgate.sock").path,
+            helperConfigPath: tempDir.appendingPathComponent("config.json").path
+        )
+
+        let plistXML = helperMgr.generateLaunchDaemonPlist(allowedUID: 501)
+        XCTAssertTrue(plistXML.contains("local.flowgate.daemon"))
+        XCTAssertTrue(plistXML.contains("FLOWGATE_RPC_ALLOWED_UID"))
+        XCTAssertTrue(plistXML.contains("<string>501</string>"))
+        XCTAssertTrue(plistXML.contains("utun_tun"))
+
+        // Validate generated plist XML with macOS `plutil -lint`.
+        let plistFile = tempDir.appendingPathComponent("test.plist")
+        try plistXML.write(to: plistFile, atomically: true, encoding: .utf8)
+        let lint = try ProcessShellRunner().run(executable: "/usr/bin/plutil", arguments: ["-lint", plistFile.path])
+        XCTAssertEqual(lint.exitCode, 0, "Generated LaunchDaemon plist failed plutil -lint: \(lint.stdout) \(lint.stderr)")
+
+        let fakeBin = tempDir.appendingPathComponent("flowgated")
+        let installCmd = helperMgr.buildInstallShellCommand(sourceDaemonBinary: fakeBin, allowedUID: 501)
+        XCTAssertTrue(installCmd.contains("launchctl bootstrap system"))
+        XCTAssertTrue(installCmd.contains("chmod 755"))
+
+        let uninstallCmd = helperMgr.buildUninstallShellCommand()
+        XCTAssertTrue(uninstallCmd.contains("launchctl bootout system/local.flowgate.daemon"))
+        XCTAssertTrue(uninstallCmd.contains("rm -f"))
+    }
+
+    func testPrivilegedHelperStatusNotInstalled() async {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("fg-hstat-\(UUID().uuidString)")
+        let mgr = PrivilegedHelperManager(
+            helperBinaryPath: tempDir.appendingPathComponent("missing-bin").path,
+            launchDaemonPlistPath: tempDir.appendingPathComponent("missing.plist").path,
+            helperSocketPath: tempDir.appendingPathComponent("missing.sock").path
+        )
+        let status = await mgr.checkStatus()
+        XCTAssertEqual(status, .notInstalled)
+    }
+
+    // MARK: - InstalledAppScanner & RPC Security Boundaries
+
+    func testInstalledAppScannerMultiProcessHeuristicsAndBundleInspection() throws {
+        XCTAssertTrue(InstalledAppScanner.isMultiProcessContainer(name: "Cursor", bundleIdentifier: "com.todesktop.cursor", bundleURL: nil))
+        XCTAssertTrue(InstalledAppScanner.isMultiProcessContainer(name: "Google Chrome", bundleIdentifier: "com.google.Chrome", bundleURL: nil))
+        XCTAssertTrue(InstalledAppScanner.isMultiProcessContainer(name: "iTerm2", bundleIdentifier: "com.googlecode.iterm2", bundleURL: nil))
+        XCTAssertFalse(InstalledAppScanner.isMultiProcessContainer(name: "Calculator", bundleIdentifier: "com.apple.calculator", bundleURL: nil))
+
+        // Inspect a real macOS system app bundle if present.
+        let safariURL = URL(fileURLWithPath: "/System/Applications/Safari.app")
+        if FileManager.default.fileExists(atPath: safariURL.path) {
+            let info = InstalledAppScanner.inspectAppBundle(at: safariURL)
+            XCTAssertNotNil(info)
+            XCTAssertEqual(info?.bundleName, "Safari.app")
+            XCTAssertEqual(info?.isMultiProcessContainer, true)
+        }
+    }
+
+    func testRPCClientRejectsOverlongUnixSocketPathAndMissingSocket() async {
+        let tooLong = "/tmp/" + String(repeating: "a", count: 120) + ".sock"
+        let client = FlowGateRPCClient(socketPath: tooLong)
+        do {
+            _ = try await client.status()
+            XCTFail("Expected socketPathTooLong error")
+        } catch let err as FlowGateRPCError {
+            if case .socketPathTooLong = err {
+                // Expected
+            } else {
+                XCTFail("Expected socketPathTooLong, got \(err)")
+            }
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
+        }
+
+        let missing = FlowGateRPCClient(socketPath: "/tmp/fg-definitely-nonexistent-\(UUID().uuidString.prefix(8)).sock")
+        let reachable = await missing.isReachable()
+        XCTAssertFalse(reachable)
+    }
+}
+
+// MARK: - Mock Shell Runner for SystemProxyManager
+
+private final class MockShellRunner: ShellCommandRunning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _calls: [[String]] = []
+
+    var recordedCalls: [[String]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _calls
+    }
+
+    func clearRecordedCalls() {
+        lock.lock()
+        _calls.removeAll()
+        lock.unlock()
+    }
+
+    func run(executable: String, arguments: [String]) throws -> ShellCommandResult {
+        lock.lock()
+        _calls.append(arguments)
+        lock.unlock()
+
+        guard let cmd = arguments.first else {
+            return ShellCommandResult(exitCode: 0, stdout: "")
+        }
+        switch cmd {
+        case "-listallnetworkservices":
+            return ShellCommandResult(
+                exitCode: 0,
+                stdout: """
+                An asterisk (*) denotes that a network service is disabled.
+                Wi-Fi
+                *Thunderbolt Bridge
+                """
+            )
+        case "-getwebproxy":
+            return ShellCommandResult(
+                exitCode: 0,
+                stdout: """
+                Enabled: Yes
+                Server: 10.0.0.2
+                Port: 8080
+                Authenticated Proxy Enabled: 0
+                """
+            )
+        case "-getsecurewebproxy", "-getsocksfirewallproxy":
+            return ShellCommandResult(
+                exitCode: 0,
+                stdout: """
+                Enabled: No
+                Server:
+                Port: 0
+                Authenticated Proxy Enabled: 0
+                """
+            )
+        default:
+            return ShellCommandResult(exitCode: 0, stdout: "")
+        }
+    }
+}

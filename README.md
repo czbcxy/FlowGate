@@ -1,3 +1,107 @@
 # FlowGate
 
-Clean-room macOS rule-based TCP/UDP proxy router & live traffic diagnostics tool (Go utun core + SwiftUI native app).
+**FlowGate** 是一款面向 macOS（14.0+）的洁净室原创**规则化 TCP/UDP 流向路由与实时流量诊断桌面应用**。项目采用 **Go 双挡路由核心（`flowgated`）+ SwiftUI 原生单窗口客户端（`FlowGate.app`）** 的全栈架构，100% 独立实现，零 GPL/AGPL 传染性依赖。
+
+---
+
+## 为什么选择 FlowGate（五大原创体验升级）
+
+1. **祖先进程树匹配（Ancestor Process Tree）**：
+   在 macOS 上通过内核 `libproc` 实时回溯 `pbi_ppid` 祖先链。只需选中 `iTerm.app`、`Terminal.app`、`Cursor.app` 或浏览器，勾选「同时匹配子进程（祖先树）」，即可自动覆盖终端派生的 `git`、`ssh`、`go`、`npm`、`python` 以及 Electron/Chromium 渲染进程，告别逐个手填子进程名的繁琐操作。
+2. **「为什么走这条线」全链路决策解释（Explain）**：
+   每一条活跃或历史连接、以及「连通性诊断 → 规则命中沙盒」都内置逐条策略评估轨迹（从策略 `#1` 到命中策略或兜底出口，完整呈现跳过原因、命中维度与 Fake-IP / TLS SNI / QUIC SNI / HTTP Host 域名来源）。
+3. **四级通道健康体检（DiagnoseTunnel）**：
+   内置 `DNS 解析 → TCP 握手 → TLS/代理认证 → 出口连通` 四级流水线体检，实时标注每阶段耗时与精确失败点，支持单通道一键体检与全通道并发批量测速。
+4. **6 套原生一键场景策略模板**：
+   开箱即用覆盖日常高频需求——**AI 工具分流**、**开发终端与 Git 走指定通道**、**指定 App 强制走公司通道**、**某 App 彻底拦截断网**、**内网与本地直连优先**、**仅浏览器走代理**，一键下发并热生效。
+5. **现代单窗口 SwiftUI + 实时菜单栏**：
+   采用原生 `NavigationSplitView` 五页导航（概览 / 流向策略 / 出口通道 / 连通性诊断 / 设置）+ 底部可展开 1Hz 实时流向时间线 + 实时刷新挡位与上下行速率的 `MenuBarExtra`，支持运行中 App 图标拾取、访达拖入 `.app` 建规、多跳串联链拖拽排序与通道组（Failover / Lowest-RTT / eTLD+1 一致性哈希）。
+
+---
+
+## 双挡架构原理
+
+FlowGate 在统一核心引擎 `flowgated` 内提供两种可热切换的流量接管挡位：
+
+| 挡位 | 模式标识 | 权限要求 | 工作原理 | 适用场景 |
+| :--- | :--- | :--- | :--- | :--- |
+| **一挡：本地混合网关** | `local_gateway` | **零密码 / 普通用户态** | 在本地（默认 `127.0.0.1:7890`）提供 HTTP CONNECT + SOCKS5 混合监听，并可选一键接管 macOS 系统 HTTP/HTTPS/SOCKS 代理（退出或停机时自动原子恢复原配置）。 | 日常轻量分流、无需安装系统级守护进程。 |
+| **二挡：TUN 全局接管** | `utun_tun` | 首次安装输一次管理员密码 | 通过 macOS `utun` 虚拟网卡 + gVisor 用户态 TCP/IP 协议栈透明接管 TCP/UDP 流量，结合 RFC 2544 Fake-IP（`198.18.0.0/15`）、只读 SNI/HTTP Host 嗅探、物理网卡 `IP_BOUND_IF` 绑定与自身 PID 熔断防环路。 | 透明覆盖不读取系统代理的终端 CLI、IDE、SSH 与 UDP 应用。 |
+
+核心与界面通过本地 Unix Domain Socket NDJSON RPC 通信，支持状态查询、热重载配置、模板应用、规则沙盒 `Explain`、四级通道体检 `DiagnoseTunnel`、1Hz 流量推送 `stream_traffic` 及单连接/全量断开控制。
+
+---
+
+## 权限与安全模型
+
+- **默认免提权运行**：首次打开 `FlowGate.app` 默认运行在用户态 `local_gateway` 挡位，不请求管理员密码。
+- **系统代理原子恢复**：启用系统代理接管前，FlowGate 会完整快照所有活跃网络服务原有的 HTTP/HTTPS/SOCKS 代理配置并持久化备份；在关闭开关、停止引擎、退出应用或异常崩溃后下次启动时自动原子恢复。
+- **TUN 提权 Helper 最小权限隔离**：
+  - 仅在用户主动启用 TUN 挡位时，通过系统管理员授权将内置 `flowgated` 安装至 `/Library/PrivilegedHelperTools/local.flowgate.daemon` 并注册 `LaunchDaemon`。
+  - 控制通道 `/var/run/flowgate.sock` 强制 `0660` 权限，并在内核侧通过 macOS `LOCAL_PEERCRED` 校验对端 UID，拒绝其他本地用户进程接入。
+- **配置合规**：仅采用自研声明式 JSON Schema v1.0（参见 `spec/flowgate-config.schema.json`），支持原生 JSON 导入导出。
+
+---
+
+## 目录结构
+
+```text
+flowgate/
+├── core/                         # Go 双挡核心引擎 (flowgated) 与 8 个自动化测试包
+│   ├── cmd/flowgated/            # 守护进程入口
+│   └── internal/                 # config / policy / dialer / dns / platform / engine / rpc / compliance
+├── macos/                        # SwiftPM 原生 macOS 工程 (Swift 6 / macOS 14.0+)
+│   ├── Package.swift
+│   ├── FlowGateCore/             # Unix Socket RPC 客户端、App 扫描器、系统代理恢复、Helper 管理、棱镜图标绘制
+│   ├── FlowGateApp/              # SwiftUI 单窗口 5 页主界面、1Hz 实时流向时间线、实时 MenuBarExtra
+│   ├── FlowGateTests/            # 跨语言 Go flowgated 真实 RPC 集成测试与单测
+│   └── Resources/AppIcon.icns    # 原创几何分流棱镜应用图标
+├── scripts/
+│   ├── generate-app-icon.swift   # 生成多分辨率 AppIcon.icns
+│   └── build-macos-app.sh        # 全栈 Release 编译、打包 FlowGate.app 与签名校验
+└── spec/
+    └── flowgate-config.schema.json
+```
+
+---
+
+## 构建、测试与打包
+
+### 环境要求
+
+- macOS 14.0+（Apple Silicon 或 Intel）
+- Go 1.24+
+- Xcode / Swift 6.0+ 命令行工具
+
+### 运行自动化测试
+
+```bash
+# 1. 运行 Go 核心 8 个测试包（含竞态检测与开源许可合规审计）
+cd core && go test -race -count=1 ./... && go vet ./...
+
+# 2. 运行 Swift 核心单测与跨语言 Go flowgated 真实 Unix Socket 集成测试
+swift test --package-path macos
+```
+
+### 一键打包 `dist/FlowGate.app`
+
+```bash
+./scripts/build-macos-app.sh
+```
+
+脚本会自动完成：
+1. 生成原创几何棱镜图标 `macos/Resources/AppIcon.icns`；
+2. Release 编译 Go 核心 `dist/flowgated`（`-trimpath -ldflags="-s -w"`）；
+3. Release 编译 SwiftUI 客户端 `FlowGateApp`；
+4. 组装 `dist/FlowGate.app`（内含 `FlowGate`、`flowgated`、`AppIcon.icns` 与 `Info.plist`）；
+5. 执行 `plutil -lint` 与 `codesign --verify --deep --strict` 校验。
+
+---
+
+## 洁净室与开源许可声明
+
+FlowGate 为 100% 洁净室原创实现，不含任何 GPL/AGPL 依赖。Go 核心直接依赖均经过自动化合规测试（`core/internal/compliance`）校验，仅使用 OSI 宽松许可库：
+
+- `gvisor.dev/gvisor`（Apache-2.0）
+- `github.com/miekg/dns`（BSD-3-Clause）
+- `golang.org/x/net`、`golang.org/x/sync`、`golang.org/x/sys`（BSD-3-Clause）

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 
 	"golang.org/x/sys/unix"
 )
@@ -20,8 +21,26 @@ type PeerCred struct {
 	GID uint32
 }
 
+// allowedHelperPeerUID returns the explicitly configured non-root desktop user UID
+// when flowgated is running as root (Privileged Helper mode) with FLOWGATE_RPC_ALLOWED_UID set.
+func allowedHelperPeerUID() (uint32, bool) {
+	if os.Geteuid() != 0 {
+		return 0, false
+	}
+	raw := os.Getenv("FLOWGATE_RPC_ALLOWED_UID")
+	if raw == "" {
+		return 0, false
+	}
+	parsed, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return uint32(parsed), true
+}
+
 // verifyPeerAuth verifies that the Unix socket peer belongs to the same effective UID
-// as the FlowGate daemon (or root UID 0) via macOS LOCAL_PEERCRED.
+// as the FlowGate daemon (or root UID 0, or the explicitly authorized desktop UID when
+// running as a root Privileged Helper) via macOS LOCAL_PEERCRED.
 func verifyPeerAuth(conn net.Conn) (PeerCred, error) {
 	uc, ok := conn.(*net.UnixConn)
 	if !ok {
@@ -44,7 +63,8 @@ func verifyPeerAuth(conn net.Conn) (PeerCred, error) {
 	}
 
 	myUID := uint32(os.Geteuid())
-	if cred.Uid != myUID && cred.Uid != 0 {
+	allowedUID, hasAllowed := allowedHelperPeerUID()
+	if cred.Uid != myUID && cred.Uid != 0 && !(hasAllowed && cred.Uid == allowedUID) {
 		return PeerCred{}, fmt.Errorf("rpc: peer UID %d unauthorized (daemon UID %d)", cred.Uid, myUID)
 	}
 	var gid uint32
