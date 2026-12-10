@@ -15,6 +15,7 @@ struct SimpleModeView: View {
     @State private var extraAppTokens: Set<String> = []
     @State private var showAllServices: Bool = false
     @State private var showSimpleSettings: Bool = false
+    @State private var showDiagnosis: Bool = false
 
     /// Other (non-active) services shown as mini status cards — 多订阅场景
     /// 「用这个」切换，最多露 2 张，超出收叠。
@@ -68,6 +69,9 @@ struct SimpleModeView: View {
         }
         .sheet(isPresented: $showSimpleSettings) {
             SimpleSettingsView(viewModel: viewModel)
+        }
+        .sheet(isPresented: $showDiagnosis) {
+            SimpleDiagnosisSheet(viewModel: viewModel)
         }
         .alert("切换到专业模式？", isPresented: $showProModeConfirm) {
             Button("取消", role: .cancel) {}
@@ -470,9 +474,10 @@ struct SimpleModeView: View {
 
     private var fixItRow: some View {
         Button {
+            showDiagnosis = true
             isCheckingHealth = true
             Task {
-                await viewModel.runSimpleHealthCheck()
+                await viewModel.runSimpleDiagnosis()
                 isCheckingHealth = false
             }
         } label: {
@@ -587,5 +592,89 @@ private struct SimpleSettingsView: View {
         }
         .padding(22)
         .frame(width: 380, height: 300)
+    }
+}
+
+// MARK: - 一键诊断结果（出问题了？）
+
+/// Shows the running check, then a one-sentence human conclusion plus a
+/// tappable fix button (e.g. 「这条线路卡在认证 … 建议换到 X」[换到这条]).
+private struct SimpleDiagnosisSheet: View {
+    @ObservedObject var viewModel: FlowGateViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 8) {
+                Image(systemName: "stethoscope")
+                    .foregroundStyle(Color.accentColor)
+                Text("检查这条线通不通")
+                    .font(.title3.bold())
+            }
+
+            if viewModel.isSimpleDiagnosing {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("正在逐条检查你的线路，通常几秒钟…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else if let d = viewModel.simpleDiagnosis {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(d.headline)
+                        .font(.callout.weight(.semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !d.detail.isEmpty {
+                        Text(d.detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    HStack(spacing: 10) {
+                        if d.fix != .none {
+                            Button {
+                                Task {
+                                    await viewModel.applySimpleDiagnosisFix()
+                                    dismiss()
+                                }
+                            } label: {
+                                Text(d.fixLabel)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        Button("再查一次") {
+                            Task { await viewModel.runSimpleDiagnosis() }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            } else {
+                Text("没有发现结果，再点一次「出问题了」试试。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Divider()
+            HStack {
+                Text("想看逐步排查细节？")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("去专业模式看") {
+                    UserDefaults.standard.set(true, forKey: "flowgate.proModeHintShown")
+                    viewModel.proModeEnabled = true
+                    viewModel.selectedSection = .diagnostics
+                    dismiss()
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
+        }
+        .padding(20)
+        .frame(width: 420, height: 260)
     }
 }

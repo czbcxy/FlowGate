@@ -1320,6 +1320,171 @@ public final class FlowGateViewModel: ObservableObject {
         await probeAndSelectFastestNode(subscriptionID: activeID)
     }
 
+    // MARK: - 一键人话诊断（出问题了？）
+
+    /// Human-language outcome of the simple-mode one-tap check.
+    public struct SimpleDiagnosis: Sendable, Equatable {
+        public enum Fix: Sendable, Equatable {
+            case reconnect
+            case switchLine(tunnelID: String, name: String)
+            case refreshSubscription(subID: String)
+            case pasteLink
+            case none
+        }
+        public var headline: String
+        public var detail: String
+        public var fix: Fix
+        public var fixLabel: String
+    }
+
+    @Published public var simpleDiagnosis: SimpleDiagnosis?
+    @Published public var isSimpleDiagnosing: Bool = false
+
+    /// Runs the one-tap check and produces a jargon-free conclusion plus a
+    /// fix action: reconnect → probe all lines of the active service →
+    /// "卡在认证，建议换到 X" style result.
+    public func runSimpleDiagnosis() async {
+        isSimpleDiagnosing = true
+        simpleDiagnosis = nil
+        defer { isSimpleDiagnosing = false }
+
+        if !isEngineConnected {
+            await connectOrStartEngine()
+            guard isEngineConnected else {
+                simpleDiagnosis = SimpleDiagnosis(
+                    headline: "没连上。",
+                    detail: "引擎没起来，或者连接刚掉了。",
+                    fix: .reconnect,
+                    fixLabel: "重新连接"
+                )
+                return
+            }
+        }
+
+        guard hasProxyTarget || activeSubscriptionID != nil else {
+            simpleDiagnosis = SimpleDiagnosis(
+                headline: "还没有可用线路。",
+                detail: "把机场发你的链接贴到主屏的框里，会自动帮你挑最快的。",
+                fix: .pasteLink,
+                fixLabel: "去贴链接"
+            )
+            return
+        }
+
+        if let activeID = activeSubscriptionID {
+            await diagnoseActiveService(subID: activeID)
+            return
+        }
+
+        // Hand-made tunnel without a subscription: check the current line only.
+        let target = config.defaultTarget
+        await diagnoseTunnel(id: target)
+        if let rep = diagnosticReports[target] {
+            if rep.healthy {
+                simpleDiagnosis = SimpleDiagnosis(
+                    headline: "现在是通的，走的是「\(currentLineLabel)」。",
+                    detail: SimpleCopy.latencyText(rep.totalLatencyMS).map { "当前速度 \($0)。" } ?? "",
+                    fix: .none,
+                    fixLabel: ""
+                )
+            } else {
+                simpleDiagnosis = SimpleDiagnosis(
+                    headline: SimpleCopy.conclusion(for: rep),
+                    detail: "去专业模式的「连通性诊断」能看逐步排查细节。",
+                    fix: .none,
+                    fixLabel: ""
+                )
+            }
+        } else {
+            simpleDiagnosis = SimpleDiagnosis(
+                headline: "检查没跑成，再点一次试试。",
+                detail: "",
+                fix: .none,
+                fixLabel: ""
+            )
+        }
+    }
+
+    private func diagnoseActiveService(subID: String) async {
+        let subTunnels = tunnels(forSubscriptionID: subID)
+        let ids = subTunnels.map(\.id)
+        guard !ids.isEmpty else {
+            simpleDiagnosis = SimpleDiagnosis(
+                headline: "这个服务还没有可用线路。",
+                detail: "更新一下订阅试试，不行就找机场要新链接。",
+                fix: .refreshSubscription(subID: subID),
+                fixLabel: "更新订阅"
+            )
+            return
+        }
+        do {
+            let reports = try await rpcClient.diagnoseAll(
+                tunnelIDs: ids,
+                probeTarget: "1.1.1.1:443",
+                timeoutMS: 6000
+            )
+            for rep in reports {
+                diagnosticReports[rep.tunnelID] = rep
+            }
+            let healthy = reports.filter(\.healthy).sorted { $0.totalLatencyMS < $1.totalLatencyMS }
+            let currentRep = diagnosticReports[config.defaultTarget]
+
+            if let cur = currentRep, cur.healthy {
+                simpleDiagnosis = SimpleDiagnosis(
+                    headline: "现在是通的，走的是「\(currentLineLabel)」。",
+                    detail: SimpleCopy.latencyText(cur.totalLatencyMS)
+                        .map { "当前速度 \($0)。觉得慢可以手动换一条。" } ?? "",
+                    fix: .none,
+                    fixLabel: ""
+                )
+                return
+            }
+
+            if let best = healthy.first,
+               let bestTunnel = subTunnels.first(where: { $0.id == best.tunnelID }) {
+                let reason = currentRep.map { SimpleCopy.conclusion(for: $0) } ?? "当前这条线路不通。"
+                simpleDiagnosis = SimpleDiagnosis(
+                    headline: reason + "建议换到「\(bestTunnel.name)」。",
+                    detail: "测了 \(reports.count) 条线路，\(healthy.count) 条能用，「\(bestTunnel.name)」最快（\(best.totalLatencyMS)ms）。",
+                    fix: .switchLine(tunnelID: best.tunnelID, name: bestTunnel.name),
+                    fixLabel: "换到这条"
+                )
+                return
+            }
+
+            simpleDiagnosis = SimpleDiagnosis(
+                headline: "这个套餐的 \(reports.count) 条线路都连不上。",
+                detail: "可能是套餐到期、链接失效或服务商故障。先更新订阅试试，不行就找机场要新链接。",
+                fix: .refreshSubscription(subID: subID),
+                fixLabel: "更新订阅"
+            )
+        } catch {
+            simpleDiagnosis = SimpleDiagnosis(
+                headline: "检查没跑成，再点一次试试。",
+                detail: error.localizedDescription,
+                fix: .none,
+                fixLabel: ""
+            )
+        }
+    }
+
+    /// Executes the fix attached to the current diagnosis.
+    public func applySimpleDiagnosisFix() async {
+        guard let d = simpleDiagnosis else { return }
+        switch d.fix {
+        case .reconnect:
+            await connectOrStartEngine()
+        case .switchLine(let tunnelID, let name):
+            await setDefaultTarget(tunnelID, label: name)
+        case .refreshSubscription(let subID):
+            await refreshSubscription(id: subID)
+            await probeAndSelectFastestNode(subscriptionID: subID, quiet: true)
+        case .pasteLink, .none:
+            break
+        }
+        simpleDiagnosis = nil
+    }
+
     // MARK: - Launch at Login & Notifications (simple settings)
 
     public var launchAtLoginEnabled: Bool {
