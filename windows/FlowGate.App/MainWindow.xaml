@@ -1,0 +1,311 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="FlowGate.App.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="FlowGate">
+
+    <Grid Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+            <StackPanel
+                MaxWidth="680"
+                HorizontalAlignment="Stretch"
+                Padding="24,20,24,28"
+                Spacing="16">
+
+                <!-- Header -->
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Spacing="2">
+                        <TextBlock
+                            Text="FlowGate"
+                            FontSize="24"
+                            FontWeight="SemiBold" />
+                        <TextBlock
+                            Text="贴进链接就能上网，按应用决定走哪条线。"
+                            FontSize="13"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                    <ProgressRing
+                        x:Name="BusyRing"
+                        Grid.Column="1"
+                        Width="22"
+                        Height="22"
+                        IsActive="False"
+                        Visibility="Collapsed"
+                        VerticalAlignment="Center" />
+                </Grid>
+
+                <!-- Transient feedback banner -->
+                <InfoBar
+                    x:Name="FeedbackInfoBar"
+                    IsOpen="False"
+                    IsClosable="True"
+                    Severity="Informational" />
+
+                <!-- 1. Route A Service & UAC Elevation Banner -->
+                <Border
+                    x:Name="ServiceBannerCard"
+                    Padding="16"
+                    CornerRadius="10"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <StackPanel Spacing="10">
+                        <InfoBar
+                            x:Name="ServiceInfoBar"
+                            IsOpen="True"
+                            IsClosable="False"
+                            Severity="Warning"
+                            Title="正在检查 FlowGate 后台服务"
+                            Message="首次使用需要一次管理员权限（UAC）安装并启动 FlowGateDaemon 服务。" />
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <Button
+                                x:Name="ServicePrimaryActionButton"
+                                Content="以管理员权限安装并启动服务"
+                                Click="ServicePrimaryActionButton_Click" />
+                            <Button
+                                x:Name="ServiceRefreshButton"
+                                Content="刷新服务状态"
+                                Click="ServiceRefreshButton_Click" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- 2. Core Status Card -->
+                <Border
+                    Padding="20"
+                    CornerRadius="12"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <StackPanel Spacing="12">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="4">
+                                <TextBlock
+                                    x:Name="ConnectionStatusText"
+                                    Text="未连接引擎"
+                                    FontSize="20"
+                                    FontWeight="SemiBold" />
+                                <TextBlock
+                                    x:Name="CurrentNodeText"
+                                    Text="请先启动后台服务"
+                                    FontSize="15" />
+                            </StackPanel>
+                            <ToggleSwitch
+                                x:Name="MasterConnectionToggle"
+                                Grid.Column="1"
+                                OnContent="已开启"
+                                OffContent="已关闭"
+                                VerticalAlignment="Center"
+                                Toggled="MasterConnectionToggle_Toggled" />
+                        </Grid>
+
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <TextBlock
+                                x:Name="LatencyText"
+                                Text="待测速"
+                                FontSize="13"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock
+                                Text="·"
+                                FontSize="13"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock
+                                x:Name="SystemProxyText"
+                                Text="系统代理：未接管"
+                                FontSize="13"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
+
+                        <TextBlock
+                            x:Name="QuotaAndExpireText"
+                            Text="导入订阅链接后，这里会显示剩余流量和到期时间"
+                            FontSize="13"
+                            TextWrapping="Wrap"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <Button
+                                x:Name="SwitchNodeButton"
+                                Content="换一个线路"
+                                Click="SwitchNodeButton_Click" />
+                            <Button
+                                x:Name="RefreshSubscriptionButton"
+                                Content="刷新订阅"
+                                Click="RefreshSubscriptionButton_Click" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
+                <!-- 3. Paste-to-Import Subscription Box -->
+                <Border
+                    Padding="18"
+                    CornerRadius="12"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <StackPanel Spacing="10">
+                        <TextBlock
+                            Text="导入订阅链接"
+                            FontSize="16"
+                            FontWeight="SemiBold" />
+                        <Grid ColumnSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox
+                                x:Name="SubscriptionInputBox"
+                                PlaceholderText="把机场发你的链接贴进来，自动搞定"
+                                AcceptsReturn="False"
+                                TextChanged="SubscriptionInputBox_TextChanged" />
+                            <Button
+                                x:Name="ImportSubscriptionButton"
+                                Grid.Column="1"
+                                Content="一键导入"
+                                Click="ImportSubscriptionButton_Click" />
+                        </Grid>
+                        <TextBlock
+                            x:Name="SubscriptionHintText"
+                            Text="粘贴链接后会自动识别并导入，也可点右侧按钮手动导入。"
+                            FontSize="12"
+                            TextWrapping="Wrap"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                </Border>
+
+                <!-- 4. Simple App Routing ("什么 App 走哪条线") + Explain Test -->
+                <Border
+                    Padding="18"
+                    CornerRadius="12"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <StackPanel Spacing="12">
+                        <TextBlock
+                            Text="什么 App 走哪条线"
+                            FontSize="16"
+                            FontWeight="SemiBold" />
+
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="136" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox
+                                x:Name="AppProcessInputBox"
+                                PlaceholderText="输入进程名，如 chrome.exe / WeChat.exe" />
+                            <ComboBox
+                                x:Name="AppActionComboBox"
+                                Grid.Column="1"
+                                HorizontalAlignment="Stretch"
+                                SelectedIndex="0">
+                                <ComboBoxItem Content="走代理" Tag="proxy" />
+                                <ComboBoxItem Content="不走代理" Tag="direct" />
+                                <ComboBoxItem Content="拦截联网" Tag="reject" />
+                            </ComboBox>
+                            <Button
+                                x:Name="AddAppRuleButton"
+                                Grid.Column="2"
+                                Content="添加"
+                                Click="AddAppRuleButton_Click" />
+                        </Grid>
+
+                        <StackPanel x:Name="AppRulesHost" Spacing="8" />
+
+                        <Border
+                            Padding="12"
+                            CornerRadius="8"
+                            BorderThickness="1"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                            <StackPanel Spacing="8">
+                                <TextBlock
+                                    Text="快速测试某应用访问某网站会走哪条线"
+                                    FontSize="13"
+                                    FontWeight="SemiBold" />
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox
+                                        x:Name="ExplainProcessBox"
+                                        Text="msedge.exe"
+                                        PlaceholderText="进程名 (如 msedge.exe)" />
+                                    <TextBox
+                                        x:Name="ExplainDomainBox"
+                                        Grid.Column="1"
+                                        Text="api.openai.com"
+                                        PlaceholderText="目标域名" />
+                                    <Button
+                                        x:Name="RunExplainButton"
+                                        Grid.Column="2"
+                                        Content="测一下"
+                                        Click="RunExplainButton_Click" />
+                                </Grid>
+                                <TextBlock
+                                    x:Name="ExplainSummaryText"
+                                    Text="输入进程名或域名，点「测一下」查看会走哪条线。"
+                                    FontSize="12"
+                                    TextWrapping="Wrap"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Border>
+
+                <!-- 5. "出问题了？" Diagnostics & Recovery -->
+                <Border
+                    Padding="18"
+                    CornerRadius="12"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <StackPanel Spacing="10">
+                        <TextBlock
+                            Text="出问题了？点我检查一下"
+                            FontSize="16"
+                            FontWeight="SemiBold" />
+                        <TextBlock
+                            x:Name="DiagnosticSummaryText"
+                            Text="遇到打不开网页或卡顿？点「开始检查」一键排查并自动恢复。"
+                            FontSize="13"
+                            TextWrapping="Wrap" />
+                        <StackPanel Orientation="Horizontal" Spacing="10">
+                            <Button
+                                x:Name="RunDiagnosticsButton"
+                                Content="开始检查"
+                                Click="RunDiagnosticsButton_Click" />
+                            <Button
+                                x:Name="RepairProxyButton"
+                                Content="恢复系统代理"
+                                Click="RepairProxyButton_Click" />
+                            <Button
+                                x:Name="CopyDiagnosticsButton"
+                                Content="复制诊断信息"
+                                Click="CopyDiagnosticsButton_Click" />
+                        </StackPanel>
+                        <TextBox
+                            x:Name="DiagnosticDetailsBox"
+                            IsReadOnly="True"
+                            AcceptsReturn="True"
+                            TextWrapping="Wrap"
+                            MaxHeight="180"
+                            Visibility="Collapsed" />
+                    </StackPanel>
+                </Border>
+
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</Window>

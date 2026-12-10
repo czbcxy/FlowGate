@@ -318,39 +318,242 @@ func TestFiletimeToUnix(t *testing.T) {
 	}
 }
 
-// --- primary adapter selection -------------------------------------------------
+// --- primary adapter selection & IPv4/IPv6 binder ----------------------------
 
-func adapter(idx4, idx6 uint32, name, desc string, ifType uint32, up, unicast bool) windowsAdapter {
+type fakeRawConn struct {
+	fd uintptr
+}
+
+func (f fakeRawConn) Control(fn func(fd uintptr)) error {
+	fn(f.fd)
+	return nil
+}
+
+func (f fakeRawConn) Read(func(fd uintptr) bool) error  { return nil }
+func (f fakeRawConn) Write(func(fd uintptr) bool) error { return nil }
+
+func adapterWithMetric(idx4, idx6 uint32, luid uint64, name, desc string, ifType, m4, m6 uint32, up, unicast bool) windowsAdapter {
 	return windowsAdapter{
-		ifIndex4: idx4, ifIndex6: idx6, friendlyName: name, description: desc,
-		ifType: ifType, up: up, hasUnicast: unicast,
+		ifIndex4: idx4, ifIndex6: idx6, luid: luid, friendlyName: name, description: desc,
+		ifType: ifType, ipv4Metric: m4, ipv6Metric: m6, up: up, hasUnicast: unicast,
 	}
 }
 
-func TestChoosePrimaryAdapter(t *testing.T) {
-	phys := adapter(12, 12, "Ethernet", "Intel I211", 6 /* ethernet */, true, true)
-	wifi := adapter(7, 7, "Wi-Fi", "Intel Wi-Fi 6E", 71, true, true)
-	loop := adapter(1, 1, "Loopback", "Software Loopback", 24, true, true)
-	tun := adapter(20, 20, "Wintun Userspace Tunnel", "FlowGate utun", 131, true, true)
-	down := adapter(30, 30, "Old Nic", "disabled", 6, false, true)
-	noAddr := adapter(40, 40, "Empty Nic", "no addr", 6, true, false)
+func defaultRoute4(ifIdx uint32, luid uint64, metric uint32) windowsRoute {
+	return windowsRoute{family: uint16(windows.AF_INET), ifIndex: ifIdx, luid: luid, prefixLength: 0, metric: metric}
+}
 
-	// Best-route winner on a physical adapter wins.
-	if name, idx, ok := choosePrimaryAdapter(7, []windowsAdapter{phys, wifi, loop, tun}); !ok || idx != 7 || name != "Wi-Fi" {
-		t.Fatalf("winner case: %s %d %v", name, idx, ok)
+func defaultRoute6(ifIdx uint32, luid uint64, metric uint32) windowsRoute {
+	return windowsRoute{family: uint16(windows.AF_INET6), ifIndex: ifIdx, luid: luid, prefixLength: 0, metric: metric}
+}
+
+func TestChoosePrimaryAdapterTableDriven(t *testing.T) {
+	physEth := adapterWithMetric(12, 112, 1001, "Ethernet", "Intel I211", 6, 25, 25, true, true)
+	physWiFi := adapterWithMetric(7, 107, 1002, "Wi-Fi", "Intel Wi-Fi 6E", 71, 50, 50, true, true)
+	physV4Only := adapterWithMetric(15, 0, 1003, "Ethernet 2", "Realtek PCIe GbE", 6, 15, 0, true, true)
+	loop := adapterWithMetric(1, 1, 2001, "Loopback", "Software Loopback", 24, 1, 1, true, true)
+	wintun := adapterWithMetric(20, 120, 2002, "FlowGate", "Wintun Userspace Tunnel", 131, 1, 1, true, true)
+	wintunEthType := adapterWithMetric(21, 121, 2003, "FlowGate-TUN", "Wintun Adapter", 6, 1, 1, true, true)
+	hyperV := adapterWithMetric(31, 131, 3001, "vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", 6, 5, 5, true, true)
+	docker := adapterWithMetric(32, 132, 3002, "vEthernet (DockerNAT)", "Docker Virtual Switch", 6, 10, 10, true, true)
+	vmware := adapterWithMetric(33, 133, 3003, "VMware Network Adapter VMnet8", "VMware Virtual Ethernet", 6, 12, 12, true, true)
+	down := adapterWithMetric(40, 140, 4001, "Old Nic", "disabled", 6, 1, 1, false, true)
+	noAddr := adapterWithMetric(41, 141, 4002, "Empty Nic", "no addr", 6, 1, 1, true, false)
+
+	cases := []struct {
+		name     string
+		routes   []windowsRoute
+		adapters []windowsAdapter
+		wantOK   bool
+		wantName string
+		wantIdx4 int
+		wantIdx6 int
+	}{
+		{
+			name: "wintun split-mask /1 hijack ignored, lowest-metric physical wins",
+			routes: []windowsRoute{
+				// Wintun installs 0.0.0.0/1 and 128.0.0.0/1 with metric 0; must be ignored.
+				{family: uint16(windows.AF_INET), ifIndex: 20, luid: 2002, prefixLength: 1, metric: 0},
+				{family: uint16(windows.AF_INET), ifIndex: 21, luid: 2003, prefixLength: 1, metric: 0},
+				// Even if a wintun /0 existed, wintun is hard-excluded.
+				defaultRoute4(20, 2002, 0),
+				defaultRoute4(7, 1002, 10),  // Wi-Fi effective = 10 + 50 = 60
+				defaultRoute4(12, 1001, 10), // Ethernet effective = 10 + 25 = 35
+			},
+			adapters: []windowsAdapter{wintun, wintunEthType, physWiFi, physEth, loop},
+			wantOK:   true,
+			wantName: "Ethernet",
+			wantIdx4: 12,
+			wantIdx6: 112,
+		},
+		{
+			name: "metric sorting combines route metric and interface metric",
+			routes: []windowsRoute{
+				defaultRoute4(12, 1001, 100), // Ethernet effective = 100 + 25 = 125
+				defaultRoute4(7, 1002, 5),    // Wi-Fi effective = 5 + 50 = 55
+			},
+			adapters: []windowsAdapter{physEth, physWiFi},
+			wantOK:   true,
+			wantName: "Wi-Fi",
+			wantIdx4: 7,
+			wantIdx6: 107,
+		},
+		{
+			name: "Hyper-V vEthernet / WSL / Docker / VMware deprioritized below physical NIC",
+			routes: []windowsRoute{
+				defaultRoute4(31, 3001, 1),  // Hyper-V WSL effective = 6
+				defaultRoute4(32, 3002, 1),  // Docker effective = 11
+				defaultRoute4(33, 3003, 1),  // VMware effective = 13
+				defaultRoute4(7, 1002, 100), // Physical Wi-Fi effective = 150
+			},
+			adapters: []windowsAdapter{hyperV, docker, vmware, physWiFi, loop, down, noAddr},
+			wantOK:   true,
+			wantName: "Wi-Fi",
+			wantIdx4: 7,
+			wantIdx6: 107,
+		},
+		{
+			name: "fallback to virtual switch when no physical uplink exists (e.g. VM/external switch)",
+			routes: []windowsRoute{
+				defaultRoute4(32, 3002, 20), // Docker effective = 30
+				defaultRoute4(31, 3001, 5),  // Hyper-V effective = 10
+			},
+			adapters: []windowsAdapter{loop, wintun, down, noAddr, docker, hyperV},
+			wantOK:   true,
+			wantName: "vEthernet (WSL)",
+			wantIdx4: 31,
+			wantIdx6: 131,
+		},
+		{
+			name: "IPv4-only physical adapter keeps ifIdx6 == 0 separated from ifIdx4",
+			routes: []windowsRoute{
+				defaultRoute4(15, 1003, 5), // Ethernet 2 effective = 20
+				defaultRoute4(12, 1001, 5), // Ethernet effective = 30
+			},
+			adapters: []windowsAdapter{physEth, physV4Only},
+			wantOK:   true,
+			wantName: "Ethernet 2",
+			wantIdx4: 15,
+			wantIdx6: 0,
+		},
+		{
+			name: "IPv6 default route matches physical adapter via ifIndex6",
+			routes: []windowsRoute{
+				defaultRoute6(107, 1002, 10), // Wi-Fi v6 effective = 60
+			},
+			adapters: []windowsAdapter{physEth, physWiFi, loop},
+			wantOK:   true,
+			wantName: "Wi-Fi",
+			wantIdx4: 7,
+			wantIdx6: 107,
+		},
+		{
+			name:     "empty route table falls back to lowest-metric physical adapter",
+			routes:   nil,
+			adapters: []windowsAdapter{loop, hyperV, physWiFi, physEth},
+			wantOK:   true,
+			wantName: "Ethernet",
+			wantIdx4: 12,
+			wantIdx6: 112,
+		},
+		{
+			name:     "only loopback and wintun adapters yields not-ok",
+			routes:   []windowsRoute{defaultRoute4(20, 2002, 0)},
+			adapters: []windowsAdapter{loop, wintun, wintunEthType, down, noAddr},
+			wantOK:   false,
+		},
 	}
-	// Best-route winner lands on the wintun tunnel -> fall back to first physical.
-	if name, idx, ok := choosePrimaryAdapter(20, []windowsAdapter{phys, wifi, loop, tun}); !ok || idx != 12 || name != "Ethernet" {
-		t.Fatalf("tun-fallback case: %s %d %v", name, idx, ok)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			name, idx4, idx6, ok := choosePrimaryAdapter(tc.routes, tc.adapters)
+			if ok != tc.wantOK {
+				t.Fatalf("ok=%v, want %v (got name=%q idx4=%d idx6=%d)", ok, tc.wantOK, name, idx4, idx6)
+			}
+			if !tc.wantOK {
+				return
+			}
+			if name != tc.wantName || idx4 != tc.wantIdx4 || idx6 != tc.wantIdx6 {
+				t.Fatalf("got (%q, %d, %d), want (%q, %d, %d)", name, idx4, idx6, tc.wantName, tc.wantIdx4, tc.wantIdx6)
+			}
+		})
 	}
-	// Loopback + down + no-unicast all excluded; only wifi usable.
-	if _, idx, ok := choosePrimaryAdapter(1, []windowsAdapter{loop, down, noAddr, wifi}); !ok || idx != 7 {
-		t.Fatalf("filter case: %d %v", idx, ok)
+}
+
+func TestBindControlSeparatesIPv4AndIPv6Indices(t *testing.T) {
+	type sockoptCall struct {
+		level int
+		opt   int
+		val   int
 	}
-	// Nothing usable -> not ok.
-	if _, _, ok := choosePrimaryAdapter(0, []windowsAdapter{loop, tun}); ok {
-		t.Fatal("expected not-ok when only virtual adapters exist")
-	}
+
+	t.Run("distinct ifIdx4 and ifIdx6 bind respective families", func(t *testing.T) {
+		var calls []sockoptCall
+		b := &windowsSocketBinder{
+			selfPID: 1,
+			ifName:  "Ethernet",
+			ifIdx4:  12,
+			ifIdx6:  45,
+			done:    make(chan struct{}),
+			changed: make(chan struct{}, 1),
+			setSockopt: func(_ windows.Handle, level, opt, val int) error {
+				calls = append(calls, sockoptCall{level: level, opt: opt, val: val})
+				return nil
+			},
+		}
+
+		if err := b.BindControl("tcp4", "1.1.1.1:443", fakeRawConn{fd: 99}); err != nil {
+			t.Fatalf("BindControl tcp4: %v", err)
+		}
+		if err := b.BindControl("tcp6", "[2606:4700:4700::1111]:443", fakeRawConn{fd: 99}); err != nil {
+			t.Fatalf("BindControl tcp6: %v", err)
+		}
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 sockopt calls, got %d: %+v", len(calls), calls)
+		}
+		// IPv4: network byte order of 12.
+		if calls[0].level != windows.IPPROTO_IP || calls[0].opt != ipUnicastIf || calls[0].val != int(bits.ReverseBytes32(12)) {
+			t.Fatalf("tcp4 sockopt mismatch: %+v", calls[0])
+		}
+		// IPv6: host byte order of 45 (NOT 12!).
+		if calls[1].level != windows.IPPROTO_IPV6 || calls[1].opt != ipv6UnicastIf || calls[1].val != 45 {
+			t.Fatalf("tcp6 sockopt mismatch: %+v", calls[1])
+		}
+	})
+
+	t.Run("ifIdx6 == 0 safely skips IPV6_UNICAST_IF without misusing ifIdx4", func(t *testing.T) {
+		var calls []sockoptCall
+		b := &windowsSocketBinder{
+			selfPID: 1,
+			ifName:  "Ethernet-IPv4Only",
+			ifIdx4:  12,
+			ifIdx6:  0,
+			done:    make(chan struct{}),
+			changed: make(chan struct{}, 1),
+			setSockopt: func(_ windows.Handle, level, opt, val int) error {
+				calls = append(calls, sockoptCall{level: level, opt: opt, val: val})
+				return nil
+			},
+		}
+
+		// Passing nil RawConn proves tcp6 returns early without calling Control or SetsockoptInt.
+		if err := b.BindControl("tcp6", "[2606:4700:4700::1111]:443", nil); err != nil {
+			t.Fatalf("tcp6 with ifIdx6==0 should skip cleanly: %v", err)
+		}
+		if err := b.BindControl("udp6", "[2606:4700:4700::1111]:53", nil); err != nil {
+			t.Fatalf("udp6 with ifIdx6==0 should skip cleanly: %v", err)
+		}
+		if len(calls) != 0 {
+			t.Fatalf("expected zero sockopt calls when ifIdx6==0, got %+v", calls)
+		}
+		// IPv4 still binds normally.
+		if err := b.BindControl("tcp4", "1.1.1.1:443", fakeRawConn{fd: 99}); err != nil {
+			t.Fatalf("tcp4 bind failed: %v", err)
+		}
+		if len(calls) != 1 || calls[0].level != windows.IPPROTO_IP {
+			t.Fatalf("expected single IPv4 sockopt call, got %+v", calls)
+		}
+	})
 }
 
 func TestBindControlSkipsLoopback(t *testing.T) {
@@ -366,6 +569,20 @@ func TestBindControlSkipsLoopback(t *testing.T) {
 	if err := b.BindControl("tcp4", "203.0.113.1:443", nil); err != nil {
 		t.Fatalf("no primary iface should be a no-op: %v", err)
 	}
+}
+
+func TestNewSocketBinderLiveWindowsSmoke(t *testing.T) {
+	b, err := NewSocketBinder("")
+	if err != nil {
+		t.Fatalf("NewSocketBinder: %v", err)
+	}
+	defer func() {
+		if cerr := b.Close(); cerr != nil {
+			t.Fatalf("Close: %v", cerr)
+		}
+	}()
+	name, idx4 := b.PrimaryInterface()
+	t.Logf("live Windows primary interface: name=%q ifIdx4=%d", name, idx4)
 }
 
 func TestUnicastIfByteOrder(t *testing.T) {

@@ -1,7 +1,8 @@
 //go:build !windows
 
 // These tests exercise the Unix Domain Socket transport, which does not exist
-// on Windows; the Named Pipe transport is covered by listener_windows.go.
+// on Windows; the Windows Named Pipe transport and cross-process peer auth are
+// covered by rpc_windows_test.go.
 package rpc
 
 import (

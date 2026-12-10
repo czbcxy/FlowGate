@@ -451,11 +451,14 @@ func parseOwnerPIDTable(proto string, af uint32, buf []byte) []connEntry {
 			remotePort: ntohs32(remotePort),
 			pid:        int32(pid),
 		}
+		// dwLocalAddr/dwRemoteAddr hold IPv4 bytes in network order in memory,
+		// so on little-endian Windows reading them as uint32 gives 0x0100007F
+		// for 127.0.0.1; LittleEndian.PutUint32 restores the original 4 bytes.
 		var lb [4]byte
-		binary.BigEndian.PutUint32(lb[:], localAddr)
+		binary.LittleEndian.PutUint32(lb[:], localAddr)
 		e.localIP = netip.AddrFrom4(lb)
 		var rb [4]byte
-		binary.BigEndian.PutUint32(rb[:], remoteAddr)
+		binary.LittleEndian.PutUint32(rb[:], remoteAddr)
 		e.remoteIP = netip.AddrFrom4(rb)
 		out = append(out, e)
 	}

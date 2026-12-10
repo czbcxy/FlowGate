@@ -76,3 +76,11 @@ FlowGate is a clean-room original project with zero GPL/AGPL dependencies. The G
 ## macOS Desktop Client (`macos/`)
 
 The macOS SwiftUI desktop client (`FlowGateCore` and `FlowGateApp`) has **zero third-party package dependencies** and relies exclusively on Apple system frameworks (`SwiftUI`, `AppKit`, `Foundation`, `CoreGraphics`, `CryptoKit`, `UniformTypeIdentifiers`, and POSIX `Darwin`).
+
+---
+
+## Windows Desktop Client (`windows/`)
+
+- **`FlowGate.Core`**: **Zero third-party NuGet dependencies** — relies exclusively on the .NET 8 BCL (`System.IO.Pipes`, `System.Text.Json`, `Microsoft.Win32.Registry`, `System.Security.Principal`) and Windows OS DLLs (`advapi32.dll`, `wininet.dll`).
+- **`FlowGate.App`**: Relies exclusively on Microsoft's official OS vendor SDK packages (`Microsoft.WindowsAppSDK` and `Microsoft.Windows.SDK.BuildTools`) for WinUI 3 / Single-Project Packaged MSIX desktop rendering.
+- **`FlowGate.Tests`** (test-only, not shipped in production): Uses `xUnit` (Apache-2.0) and `Microsoft.NET.Test.Sdk` (MIT).

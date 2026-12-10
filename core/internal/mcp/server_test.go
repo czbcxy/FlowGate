@@ -44,16 +44,7 @@ type rpcResponseLine struct {
 
 func startMockDaemon(t *testing.T, handler func(method string, params json.RawMessage) (any, string)) *mockDaemon {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "fg-mcp-*")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	path := filepath.Join(dir, "s.sock")
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatalf("listen unix: %v", err)
-	}
+	path, ln := listenTestIPC(t)
 	d := &mockDaemon{path: path, ln: ln, done: make(chan struct{}), handler: handler}
 	go d.serve()
 	t.Cleanup(func() {

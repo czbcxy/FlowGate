@@ -1,18 +1,23 @@
 //go:build windows
 
-// Windows physical-interface socket binder and routing-loop circuit breaker (M2):
+// Windows physical-interface socket binder and routing-loop circuit breaker (M2/M3):
 //   - IP_UNICAST_IF / IPV6_UNICAST_IF (both sockopt 31) pin outbound sockets to
 //     the primary physical uplink — the Windows analogue of macOS IP_BOUND_IF.
 //     Documented byte-order asymmetry: the IPv4 variant takes the interface
 //     index in NETWORK byte order, the IPv6 variant in HOST byte order.
+//     IPv4 and IPv6 interface indices (ifIdx4 / ifIdx6) are tracked separately
+//     so IPv6 sockets never misuse an IPv4 interface index.
 //   - NotifyRouteChange2 (overlapped callback via windows.NewCallback) drives
 //     primary-uplink tracking, cancelled by CancelMibChangeNotify2 on Close —
 //     the Windows analogue of the darwin AF_ROUTE watcher.
-//   - Primary interface selection: GetBestInterfaceEx against a literal public
-//     destination gives the route-serving ifIndex; GetAdaptersAddresses
-//     classification filters virtual interfaces (IF_TYPE_SOFTWARE_LOOPBACK=24,
-//     IF_TYPE_TUNNEL=131, and Wintun/FlowGate adapter names) instead of the
-//     darwin name-prefix blacklist.
+//   - Primary interface selection queries iphlpapi.dll GetIpForwardTable2
+//     (AF_INET and AF_INET6, freeing each table with FreeMibTable) for default
+//     routes (DestinationPrefix.PrefixLength == 0, i.e., 0.0.0.0/0 and ::/0),
+//     ignoring split-mask /1 TUN hijack routes. Routes are joined with
+//     GetAdaptersAddresses and ranked by effective metric (route Metric +
+//     interface Metric), excluding loopback, tunnel, Wintun/FlowGate, and
+//     hypervisor/virtual switch adapters (falling back to virtual switches only
+//     when no physical uplink exists).
 //   - IsSelfPID self-connection circuit breaker is unchanged from M1.
 package platform
 
@@ -40,15 +45,52 @@ const (
 )
 
 // windowsAdapter is the distilled per-adapter view used by primary-interface
-// selection (mirrors net.Interface + IfType/OperStatus).
+// selection (mirrors GetAdaptersAddresses fields).
 type windowsAdapter struct {
 	ifIndex4     uint32
 	ifIndex6     uint32
+	luid         uint64
 	friendlyName string
 	description  string
 	ifType       uint32
+	ipv4Metric   uint32
+	ipv6Metric   uint32
 	up           bool
 	hasUnicast   bool
+}
+
+// windowsRoute is the distilled view of a MIB_IPFORWARD_ROW2 entry returned by
+// GetIpForwardTable2.
+type windowsRoute struct {
+	family       uint16 // windows.AF_INET or windows.AF_INET6
+	ifIndex      uint32
+	luid         uint64
+	prefixLength uint8
+	metric       uint32
+	loopback     bool
+}
+
+// virtualSwitchKeywords identifies common hypervisor / container / virtual
+// switch NICs that should be deprioritized below physical uplinks.
+var virtualSwitchKeywords = []string{
+	"vethernet",
+	"hyper-v",
+	"wsl",
+	"docker",
+	"vmware",
+	"virtualbox",
+	"vbox",
+	"virtual ethernet",
+	"virtual switch",
+	"tap-windows",
+	"tailscale",
+	"zerotier",
+	"wireguard",
+	"nordlynx",
+	"npcap",
+	"teredo",
+	"isatap",
+	"6to4",
 }
 
 // windowsSocketBinder pins outbound sockets to the active physical uplink
@@ -60,7 +102,8 @@ type windowsSocketBinder struct {
 
 	mu     sync.RWMutex
 	ifName string
-	ifIdx  int
+	ifIdx4 int
+	ifIdx6 int
 
 	closed        atomic.Bool
 	done          chan struct{}
@@ -71,13 +114,14 @@ type windowsSocketBinder struct {
 
 	// Injectable seams for unit tests.
 	listAdapters func() ([]windowsAdapter, error)
-	bestIfIndex  func(dest netip.Addr) (uint32, error)
+	listRoutes   func() ([]windowsRoute, error)
+	setSockopt   func(s windows.Handle, level, opt, val int) error
 }
 
 // NewSocketBinder constructs a Windows SocketBinder. If overrideIf is
 // non-empty, sockets are always pinned to that interface (matched by friendly
 // name, e.g. "Ethernet"); otherwise the primary physical uplink is tracked
-// automatically via GetBestInterfaceEx + NotifyRouteChange2.
+// automatically via GetIpForwardTable2 + NotifyRouteChange2.
 func NewSocketBinder(overrideIf string) (SocketBinder, error) {
 	b := &windowsSocketBinder{
 		selfPID:      int32(os.Getpid()),
@@ -85,7 +129,8 @@ func NewSocketBinder(overrideIf string) (SocketBinder, error) {
 		done:         make(chan struct{}),
 		changed:      make(chan struct{}, 1),
 		listAdapters: listWindowsAdapters,
-		bestIfIndex:  bestInterfaceIndex,
+		listRoutes:   listWindowsDefaultRoutes,
+		setSockopt:   windows.SetsockoptInt,
 	}
 	b.refreshPrimaryInterface()
 
@@ -102,11 +147,19 @@ func (b *windowsSocketBinder) IsSelfPID(pid int32) bool {
 }
 
 // PrimaryInterface returns the currently tracked physical uplink interface
-// friendly name and IPv4 ifIndex.
+// friendly name and IPv4 ifIndex (SocketBinder contract).
 func (b *windowsSocketBinder) PrimaryInterface() (string, int) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return b.ifName, b.ifIdx
+	return b.ifName, b.ifIdx4
+}
+
+// primaryInterfaces returns the tracked uplink name alongside separate IPv4
+// and IPv6 interface indices.
+func (b *windowsSocketBinder) primaryInterfaces() (string, int, int) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.ifName, b.ifIdx4, b.ifIdx6
 }
 
 // BindControl is a net.Dialer.Control callback that sets IP_UNICAST_IF /
@@ -120,25 +173,50 @@ func (b *windowsSocketBinder) BindControl(network, address string, c syscall.Raw
 		}
 	}
 
-	_, ifIdx := b.PrimaryInterface()
-	if ifIdx <= 0 {
+	_, ifIdx4, ifIdx6 := b.primaryInterfaces()
+	if ifIdx4 <= 0 && ifIdx6 <= 0 {
 		return nil
+	}
+
+	isV4Only := strings.HasSuffix(network, "4")
+	isV6Only := strings.HasSuffix(network, "6")
+	if isV4Only && ifIdx4 <= 0 {
+		return nil
+	}
+	if isV6Only && ifIdx6 <= 0 {
+		// Safely skip IPV6_UNICAST_IF when no IPv6 interface index is available;
+		// never misuse the IPv4 interface index on an IPv6 socket.
+		return nil
+	}
+
+	setOpt := b.setSockopt
+	if setOpt == nil {
+		setOpt = windows.SetsockoptInt
 	}
 
 	var sockErr error
 	err := c.Control(func(fd uintptr) {
 		s := windows.Handle(fd)
 		switch {
-		case strings.HasSuffix(network, "4"):
+		case isV4Only:
 			// IP_UNICAST_IF takes the ifIndex in NETWORK byte order.
-			sockErr = windows.SetsockoptInt(s, windows.IPPROTO_IP, ipUnicastIf, int(bits.ReverseBytes32(uint32(ifIdx))))
-		case strings.HasSuffix(network, "6"):
+			sockErr = setOpt(s, windows.IPPROTO_IP, ipUnicastIf, int(bits.ReverseBytes32(uint32(ifIdx4))))
+		case isV6Only:
 			// IPV6_UNICAST_IF takes the ifIndex in HOST byte order.
-			sockErr = windows.SetsockoptInt(s, windows.IPPROTO_IPV6, ipv6UnicastIf, ifIdx)
+			sockErr = setOpt(s, windows.IPPROTO_IPV6, ipv6UnicastIf, ifIdx6)
 		default:
-			// Dual-stack or unspecified family: try IPv4 first, then IPv6.
-			if err4 := windows.SetsockoptInt(s, windows.IPPROTO_IP, ipUnicastIf, int(bits.ReverseBytes32(uint32(ifIdx)))); err4 != nil {
-				sockErr = windows.SetsockoptInt(s, windows.IPPROTO_IPV6, ipv6UnicastIf, ifIdx)
+			// Dual-stack or unspecified family: bind IPv4 when available,
+			// falling back to IPv6 only when ifIdx6 > 0.
+			if ifIdx4 > 0 {
+				if err4 := setOpt(s, windows.IPPROTO_IP, ipUnicastIf, int(bits.ReverseBytes32(uint32(ifIdx4)))); err4 != nil {
+					if ifIdx6 > 0 {
+						sockErr = setOpt(s, windows.IPPROTO_IPV6, ipv6UnicastIf, ifIdx6)
+					} else {
+						sockErr = err4
+					}
+				}
+			} else if ifIdx6 > 0 {
+				sockErr = setOpt(s, windows.IPPROTO_IPV6, ipv6UnicastIf, ifIdx6)
 			}
 		}
 	})
@@ -166,10 +244,25 @@ func (b *windowsSocketBinder) Close() error {
 
 func (b *windowsSocketBinder) refreshPrimaryInterface() {
 	if b.overrideIf != "" {
+		if b.listAdapters != nil {
+			if adapters, err := b.listAdapters(); err == nil {
+				for _, a := range adapters {
+					if strings.EqualFold(a.friendlyName, b.overrideIf) {
+						b.mu.Lock()
+						b.ifName = a.friendlyName
+						b.ifIdx4 = int(a.ifIndex4)
+						b.ifIdx6 = int(a.ifIndex6)
+						b.mu.Unlock()
+						return
+					}
+				}
+			}
+		}
 		if iface, err := net.InterfaceByName(b.overrideIf); err == nil {
 			b.mu.Lock()
 			b.ifName = iface.Name
-			b.ifIdx = iface.Index
+			b.ifIdx4 = iface.Index
+			b.ifIdx6 = 0
 			b.mu.Unlock()
 		}
 		return
@@ -179,72 +272,226 @@ func (b *windowsSocketBinder) refreshPrimaryInterface() {
 	if err != nil {
 		return
 	}
-	var bestIdx uint32
-	if idx, err := b.bestIfIndex(netip.MustParseAddr("8.8.8.8")); err == nil {
-		bestIdx = idx
+	var routes []windowsRoute
+	if b.listRoutes != nil {
+		if rs, rerr := b.listRoutes(); rerr == nil {
+			routes = rs
+		}
 	}
-	if name, idx, ok := choosePrimaryAdapter(bestIdx, adapters); ok {
+	if name, idx4, idx6, ok := choosePrimaryAdapter(routes, adapters); ok {
 		b.mu.Lock()
 		b.ifName = name
-		b.ifIdx = idx
+		b.ifIdx4 = idx4
+		b.ifIdx6 = idx6
 		b.mu.Unlock()
 	}
 }
 
-// choosePrimaryAdapter picks the physical uplink: the GetBestInterfaceEx winner
-// when it is a usable physical adapter, otherwise the first usable physical
-// adapter. Kept pure so unit tests can exercise every branch offline.
-func choosePrimaryAdapter(bestIdx uint32, adapters []windowsAdapter) (string, int, bool) {
-	usable := func(a windowsAdapter) bool {
-		if !a.up || !a.hasUnicast {
-			return false
-		}
-		if a.ifType == windows.IF_TYPE_SOFTWARE_LOOPBACK || a.ifType == windows.IF_TYPE_TUNNEL {
-			return false
-		}
-		nameDesc := strings.ToLower(a.friendlyName + " " + a.description)
-		if strings.Contains(nameDesc, "wintun") || strings.Contains(nameDesc, "flowgate") {
-			return false
-		}
-		return a.ifIndex4 != 0
+// isHardExcludedAdapter returns true for interfaces that must never be used as
+// the outbound physical uplink (down, no unicast address, loopback, tunnel,
+// Wintun/FlowGate adapters, or adapters with neither IPv4 nor IPv6 index).
+func isHardExcludedAdapter(a windowsAdapter) bool {
+	if !a.up || !a.hasUnicast {
+		return true
 	}
-	for _, a := range adapters {
-		if (a.ifIndex4 == bestIdx || a.ifIndex6 == bestIdx) && usable(a) {
-			return a.friendlyName, int(a.ifIndex4), true
-		}
+	if a.ifType == windows.IF_TYPE_SOFTWARE_LOOPBACK || a.ifType == windows.IF_TYPE_TUNNEL {
+		return true
 	}
-	for _, a := range adapters {
-		if usable(a) {
-			return a.friendlyName, int(a.ifIndex4), true
-		}
+	nameDesc := strings.ToLower(a.friendlyName + " " + a.description)
+	if strings.Contains(nameDesc, "wintun") || strings.Contains(nameDesc, "flowgate") {
+		return true
 	}
-	return "", 0, false
+	return a.ifIndex4 == 0 && a.ifIndex6 == 0
 }
 
-// bestInterfaceIndex resolves the ifIndex serving a route to dest via
-// iphlpapi GetBestInterfaceEx.
-func bestInterfaceIndex(dest netip.Addr) (uint32, error) {
-	var idx uint32
-	if dest.Is4() || dest.Is4In6() {
-		var a [4]byte
-		if dest.Is4() {
-			a = dest.As4()
-		} else {
-			a = dest.Unmap().As4()
+// isVirtualSwitchAdapter returns true for common virtual switch / hypervisor /
+// container / VPN adapters (Hyper-V vEthernet, WSL, Docker, VMware, VirtualBox,
+// etc.). These are deprioritized behind physical NICs and only used as a
+// fallback when no physical uplink is available.
+func isVirtualSwitchAdapter(a windowsAdapter) bool {
+	nameDesc := strings.ToLower(a.friendlyName + " " + a.description)
+	for _, kw := range virtualSwitchKeywords {
+		if strings.Contains(nameDesc, kw) {
+			return true
 		}
-		sa := &windows.SockaddrInet4{Addr: a}
-		if err := windows.GetBestInterfaceEx(sa, &idx); err != nil {
-			return 0, err
+	}
+	return false
+}
+
+// routeMatchesAdapter reports whether a default route entry targets adapter a
+// and returns the corresponding interface metric for the route's address family.
+func routeMatchesAdapter(r windowsRoute, a windowsAdapter) (ifMetric uint32, ok bool) {
+	if r.luid != 0 && a.luid != 0 && r.luid == a.luid {
+		if r.family == uint16(windows.AF_INET6) {
+			return a.ipv6Metric, true
 		}
-		return idx, nil
+		return a.ipv4Metric, true
 	}
-	var a16 [16]byte
-	a16 = dest.As16()
-	sa := &windows.SockaddrInet6{Addr: a16}
-	if err := windows.GetBestInterfaceEx(sa, &idx); err != nil {
-		return 0, err
+	switch r.family {
+	case uint16(windows.AF_INET):
+		if a.ifIndex4 != 0 && r.ifIndex == a.ifIndex4 {
+			return a.ipv4Metric, true
+		}
+	case uint16(windows.AF_INET6):
+		if a.ifIndex6 != 0 && r.ifIndex == a.ifIndex6 {
+			return a.ipv6Metric, true
+		}
+	default:
+		if a.ifIndex4 != 0 && r.ifIndex == a.ifIndex4 {
+			return a.ipv4Metric, true
+		}
+		if a.ifIndex6 != 0 && r.ifIndex == a.ifIndex6 {
+			return a.ipv6Metric, true
+		}
 	}
-	return idx, nil
+	return 0, false
+}
+
+// choosePrimaryAdapter selects the best outbound uplink from the route table
+// and adapter list, returning (friendlyName, ifIdx4, ifIdx6, ok).
+//
+// Selection tiers (each tier picks the lowest effective metric = route Metric +
+// interface Metric, ignoring any non-default route with prefixLength != 0 such
+// as wintun /1 split-mask routes):
+//  1. Physical adapter matching a /0 default route (lowest effective metric).
+//  2. Physical adapter without a matched route (lowest interface metric;
+//     fallback if GetIpForwardTable2 failed or returned empty).
+//  3. Virtual-switch adapter (Hyper-V vEthernet / VMware / etc., still
+//     excluding loopback/tunnel/wintun/flowgate) matching a /0 default route.
+//  4. Virtual-switch adapter without a matched route.
+func choosePrimaryAdapter(routes []windowsRoute, adapters []windowsAdapter) (string, int, int, bool) {
+	if a, ok := pickBestByDefaultRoute(routes, adapters, false); ok {
+		return a.friendlyName, int(a.ifIndex4), int(a.ifIndex6), true
+	}
+	if a, ok := pickBestByAdapterMetric(adapters, false); ok {
+		return a.friendlyName, int(a.ifIndex4), int(a.ifIndex6), true
+	}
+	if a, ok := pickBestByDefaultRoute(routes, adapters, true); ok {
+		return a.friendlyName, int(a.ifIndex4), int(a.ifIndex6), true
+	}
+	if a, ok := pickBestByAdapterMetric(adapters, true); ok {
+		return a.friendlyName, int(a.ifIndex4), int(a.ifIndex6), true
+	}
+	return "", 0, 0, false
+}
+
+func pickBestByDefaultRoute(routes []windowsRoute, adapters []windowsAdapter, allowVirtualSwitch bool) (windowsAdapter, bool) {
+	var (
+		best          windowsAdapter
+		bestMetric    uint64
+		bestIsIPv4    bool
+		bestHasIPv4If bool
+		found         bool
+	)
+	for _, r := range routes {
+		// Strictly consider default routes (0.0.0.0/0 and ::/0) only.
+		// Split-mask hijack routes (/1) installed by TUN adapters are ignored.
+		if r.prefixLength != 0 || r.loopback {
+			continue
+		}
+		for _, a := range adapters {
+			if isHardExcludedAdapter(a) {
+				continue
+			}
+			if !allowVirtualSwitch && isVirtualSwitchAdapter(a) {
+				continue
+			}
+			ifMetric, matched := routeMatchesAdapter(r, a)
+			if !matched {
+				continue
+			}
+			effective := uint64(r.metric) + uint64(ifMetric)
+			isV4 := r.family != uint16(windows.AF_INET6)
+			hasV4 := a.ifIndex4 != 0
+
+			better := !found ||
+				effective < bestMetric ||
+				(effective == bestMetric && isV4 && !bestIsIPv4) ||
+				(effective == bestMetric && isV4 == bestIsIPv4 && hasV4 && !bestHasIPv4If)
+			if better {
+				best = a
+				bestMetric = effective
+				bestIsIPv4 = isV4
+				bestHasIPv4If = hasV4
+				found = true
+			}
+		}
+	}
+	return best, found
+}
+
+func pickBestByAdapterMetric(adapters []windowsAdapter, allowVirtualSwitch bool) (windowsAdapter, bool) {
+	var (
+		best       windowsAdapter
+		bestMetric uint64
+		bestHasV4  bool
+		found      bool
+	)
+	for _, a := range adapters {
+		if isHardExcludedAdapter(a) {
+			continue
+		}
+		if !allowVirtualSwitch && isVirtualSwitchAdapter(a) {
+			continue
+		}
+		hasV4 := a.ifIndex4 != 0
+		metric := uint64(a.ipv4Metric)
+		if !hasV4 {
+			metric = uint64(a.ipv6Metric)
+		}
+		better := !found ||
+			(hasV4 && !bestHasV4) ||
+			(hasV4 == bestHasV4 && metric < bestMetric)
+		if better {
+			best = a
+			bestMetric = metric
+			bestHasV4 = hasV4
+			found = true
+		}
+	}
+	return best, found
+}
+
+// listWindowsDefaultRoutes queries iphlpapi.dll GetIpForwardTable2 for both
+// AF_INET and AF_INET6, frees each returned MIB table via FreeMibTable, and
+// returns default routes (DestinationPrefix.PrefixLength == 0).
+func listWindowsDefaultRoutes() ([]windowsRoute, error) {
+	var (
+		out      []windowsRoute
+		firstErr error
+	)
+	for _, family := range []uint16{uint16(windows.AF_INET), uint16(windows.AF_INET6)} {
+		var tbl *windows.MibIpForwardTable2
+		if err := windows.GetIpForwardTable2(family, &tbl); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if tbl == nil {
+			continue
+		}
+		rows := tbl.Rows()
+		for i := range rows {
+			row := &rows[i]
+			if row.DestinationPrefix.PrefixLength != 0 {
+				continue
+			}
+			out = append(out, windowsRoute{
+				family:       family,
+				ifIndex:      row.InterfaceIndex,
+				luid:         row.InterfaceLuid,
+				prefixLength: row.DestinationPrefix.PrefixLength,
+				metric:       row.Metric,
+				loopback:     row.Loopback != 0,
+			})
+		}
+		windows.FreeMibTable(unsafe.Pointer(tbl))
+	}
+	if len(out) == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return out, nil
 }
 
 // listWindowsAdapters enumerates adapters via GetAdaptersAddresses with the
@@ -280,9 +527,12 @@ func listWindowsAdapters() ([]windowsAdapter, error) {
 		a := windowsAdapter{
 			ifIndex4:     aa.IfIndex,
 			ifIndex6:     aa.Ipv6IfIndex,
+			luid:         aa.Luid,
 			friendlyName: windows.UTF16PtrToString(aa.FriendlyName),
 			description:  windows.UTF16PtrToString(aa.Description),
 			ifType:       aa.IfType,
+			ipv4Metric:   aa.Ipv4Metric,
+			ipv6Metric:   aa.Ipv6Metric,
 			up:           aa.OperStatus == windows.IfOperStatusUp,
 			hasUnicast:   aa.FirstUnicastAddress != nil,
 		}
@@ -295,11 +545,12 @@ func listWindowsAdapters() ([]windowsAdapter, error) {
 // fires on either family's route change) and refreshes the primary interface
 // on each notification. Cancelled by CancelMibChangeNotify2 in Close.
 func (b *windowsSocketBinder) startRouteWatcher() {
-	cb := windows.NewCallback(func(callerCtx, row, notifType uintptr) {
+	cb := windows.NewCallback(func(callerCtx, row, notifType uintptr) uintptr {
 		select {
 		case b.changed <- struct{}{}:
 		default:
 		}
+		return 0
 	})
 	var handle windows.Handle
 	if err := windows.NotifyRouteChange2(winAFUnspec, cb, nil, false, &handle); err != nil {
