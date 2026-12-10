@@ -21,6 +21,27 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                // 0. Interface Mode (小白 / 专业)
+                GroupBox("界面模式") {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("专业模式")
+                                .font(.subheadline.weight(.medium))
+                            Text("关闭后回到小白模式：一屏三件事（连没连上、贴链接、什么 App 走哪条线）。只切换显示层，所有配置完全共享。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { viewModel.proModeEnabled },
+                            set: { viewModel.proModeEnabled = $0 }
+                        ))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                    }
+                    .padding(10)
+                }
+
                 // 1. DNS & Fake-IP & Sniffing
                 GroupBox("DNS 模式、Fake-IP 与只读协议嗅探") {
                     VStack(alignment: .leading, spacing: 12) {

@@ -2,8 +2,10 @@ import AppKit
 import Combine
 import FlowGateCore
 import Foundation
+import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
+import UserNotifications
 
 public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     case overview
@@ -64,6 +66,14 @@ public final class FlowGateViewModel: ObservableObject {
         }
     }
     public var isSimpleMode: Bool { !proModeEnabled }
+
+    /// 通知开关：掉线等意外情况时弹一条系统通知。
+    @Published public var notificationsEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(notificationsEnabled, forKey: Self.notificationsDefaultsKey)
+            if notificationsEnabled { requestNotificationAuthorization() }
+        }
+    }
     @Published public var selectedConnectionID: String?
     @Published public var includeClosedConnections: Bool = true
     @Published public var connectionSearchText: String = ""
@@ -127,6 +137,7 @@ public final class FlowGateViewModel: ObservableObject {
 
     private static let autoRefreshHoursDefaultsKey = "flowgate.subscriptionAutoRefreshHours"
     private static let proModeDefaultsKey = "flowgate.proMode"
+    private static let notificationsDefaultsKey = "flowgate.notifyOnDrop"
     public static let defaultAutoRefreshHours = 6
 
     public init(
@@ -156,6 +167,7 @@ public final class FlowGateViewModel: ObservableObject {
             .object(forKey: Self.autoRefreshHoursDefaultsKey) as? Int
             ?? Self.defaultAutoRefreshHours
         self.proModeEnabled = UserDefaults.standard.bool(forKey: Self.proModeDefaultsKey)
+        self.notificationsEnabled = UserDefaults.standard.bool(forKey: Self.notificationsDefaultsKey)
     }
 
     // MARK: - Lifecycle
@@ -226,6 +238,7 @@ public final class FlowGateViewModel: ObservableObject {
             templates = tpls
             isEngineConnected = true
             startTrafficStream()
+            autoTakeoverSystemProxyIfNeeded()
         } catch {
             isEngineConnected = false
             status = .offline
@@ -288,6 +301,10 @@ public final class FlowGateViewModel: ObservableObject {
                         await MainActor.run {
                             self?.isEngineConnected = false
                             self?.status = .offline
+                            self?.notifyIfEnabled(
+                                title: "FlowGate 掉线了",
+                                body: "连接掉了，打开主窗口点「连接」就能恢复。"
+                            )
                         }
                     }
                     try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -351,6 +368,7 @@ public final class FlowGateViewModel: ObservableObject {
                 config = updated
                 isEngineConnected = true
                 startTrafficStream()
+                autoTakeoverSystemProxyIfNeeded()
                 showBanner(.success, "已切换到「普通模式」。")
             } catch {
                 showBanner(.error, "切换普通模式失败：\(error.localizedDescription)")
@@ -390,6 +408,13 @@ public final class FlowGateViewModel: ObservableObject {
     private func disableSystemProxySilently() {
         try? proxyManager.restoreOriginalProxies()
         systemProxyEnabled = false
+    }
+
+    /// 小白模式默认化「系统代理接管」：连上即接管、断开即恢复，用户不该感知开关。
+    /// Pro mode keeps the explicit toggle untouched.
+    private func autoTakeoverSystemProxyIfNeeded() {
+        guard isSimpleMode, status.mode == .localGateway, !systemProxyEnabled else { return }
+        setSystemProxy(enabled: true)
     }
 
     /// Refreshes the pre-takeover baseline snapshot only while FlowGate holds no
@@ -1293,6 +1318,43 @@ public final class FlowGateViewModel: ObservableObject {
             return
         }
         await probeAndSelectFastestNode(subscriptionID: activeID)
+    }
+
+    // MARK: - Launch at Login & Notifications (simple settings)
+
+    public var launchAtLoginEnabled: Bool {
+        SMAppService.mainApp.status == .enabled
+    }
+
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            objectWillChange.send()
+            showBanner(.success, enabled ? "已开启开机自动启动。" : "已关闭开机自动启动。")
+        } catch {
+            showBanner(.error, "开机自启设置失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func requestNotificationAuthorization() {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    /// Posts a macOS notification when enabled (e.g. an unexpected drop).
+    /// No-ops when the preference is off or we're not running bundled.
+    public func notifyIfEnabled(title: String, body: String) {
+        guard notificationsEnabled, Bundle.main.bundleIdentifier != nil else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        )
     }
 
     public var filteredConnections: [ConnectionSnapshot] {

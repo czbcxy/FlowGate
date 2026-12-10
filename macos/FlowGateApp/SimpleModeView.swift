@@ -14,6 +14,7 @@ struct SimpleModeView: View {
     @State private var showProModeConfirm: Bool = false
     @State private var extraAppTokens: Set<String> = []
     @State private var showAllServices: Bool = false
+    @State private var showSimpleSettings: Bool = false
 
     /// Other (non-active) services shown as mini status cards — 多订阅场景
     /// 「用这个」切换，最多露 2 张，超出收叠。
@@ -65,13 +66,28 @@ struct SimpleModeView: View {
         .onDisappear {
             autoImportTask?.cancel()
         }
+        .sheet(isPresented: $showSimpleSettings) {
+            SimpleSettingsView(viewModel: viewModel)
+        }
         .alert("切换到专业模式？", isPresented: $showProModeConfirm) {
             Button("取消", role: .cancel) {}
             Button("切换") {
+                UserDefaults.standard.set(true, forKey: Self.proModeHintDefaultsKey)
                 viewModel.proModeEnabled = true
             }
         } message: {
             Text("专业模式是完整控制台：出口通道、流向策略、诊断沙盒、DNS 高级设置都在那里。给会折腾的人用的，随时可以从设置切回来。")
+        }
+    }
+
+    private static let proModeHintDefaultsKey = "flowgate.proModeHintShown"
+
+    /// 首次切专业模式弹一次提示，之后直接切。
+    private func enterProMode() {
+        if UserDefaults.standard.bool(forKey: Self.proModeHintDefaultsKey) {
+            viewModel.proModeEnabled = true
+        } else {
+            showProModeConfirm = true
         }
     }
 
@@ -490,7 +506,15 @@ struct SimpleModeView: View {
         HStack {
             Spacer()
             Button {
-                showProModeConfirm = true
+                showSimpleSettings = true
+            } label: {
+                Label("设置", systemImage: "gearshape")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            Button {
+                enterProMode()
             } label: {
                 Label("专业模式", systemImage: "ellipsis.circle")
                     .font(.caption)
@@ -498,5 +522,70 @@ struct SimpleModeView: View {
             }
             .buttonStyle(.borderless)
         }
+    }
+}
+
+// MARK: - 小白设置（只露 3 项）
+
+/// Simple-mode settings sheet: launch-at-login, notifications, pro mode.
+/// Every other option lives in the pro settings page untouched.
+private struct SimpleSettingsView: View {
+    @ObservedObject var viewModel: FlowGateViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("设置")
+                .font(.title2.bold())
+
+            Toggle(isOn: Binding(
+                get: { viewModel.launchAtLoginEnabled },
+                set: { viewModel.setLaunchAtLogin($0) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("开机自动启动")
+                    Text("登录后自动帮你连上。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+
+            Toggle(isOn: Binding(
+                get: { viewModel.notificationsEnabled },
+                set: { viewModel.notificationsEnabled = $0 }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("掉线时通知我")
+                    Text("连接意外断开时弹一条系统通知。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+
+            Toggle(isOn: Binding(
+                get: { viewModel.proModeEnabled },
+                set: { viewModel.proModeEnabled = $0 }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("专业模式")
+                    Text("打开完整控制台：出口通道、流向策略、诊断沙盒、高级 DNS。给会折腾的人用的。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch)
+
+            Spacer()
+
+            HStack {
+                Spacer()
+                Button("完成") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(22)
+        .frame(width: 380, height: 300)
     }
 }
