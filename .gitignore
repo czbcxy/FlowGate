@@ -3,5 +3,14 @@ dist/
 .DS_Store
 macos/.build/
 macos/.swiftpm/
+windows/**/bin/
+windows/**/obj/
+windows/**/AppPackages/
 wintun.dll
 wintun-*.zip
+flowgated.exe
+*.msix
+*.msixbundle
+*.appx
+*.pfx
+*.cer

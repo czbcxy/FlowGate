@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -443,6 +444,29 @@ func computeWindowsSplitRoutes(ipv4CIDR, ipv6CIDR string) ([]netip.Prefix, error
 		)
 	}
 	return splits, nil
+}
+
+// criticalTunnelBypassSet returns the normalized set of non-loopback host
+// bypass CIDRs (/32 for IPv4, /128 for IPv6) explicitly requested via
+// cfg.BypassCIDRs (typically upstream tunnel server IPs). Failing to install
+// one of these before activating split-mask hijack routes would self-loop
+// tunnel control/data packets back into Wintun.
+func criticalTunnelBypassSet(cfg TunConfig) map[string]bool {
+	out := make(map[string]bool)
+	for _, raw := range cfg.BypassCIDRs {
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(raw))
+		if err != nil {
+			continue
+		}
+		addr := pfx.Addr().Unmap()
+		if addr.IsLoopback() || addr.IsUnspecified() {
+			continue
+		}
+		if pfx.IsSingleIP() {
+			out[pfx.Masked().String()] = true
+		}
+	}
+	return out
 }
 
 // buildWindowsBypassRoutes computes normalized bypass routes (RFC1918, CGNAT,
@@ -1107,10 +1131,32 @@ func (t *WindowsTunDevice) ConfigureRoutes(cfg TunConfig) error {
 
 	// Install bypass routes (RFC1918 + CGNAT + link-local + multicast + tunnel
 	// server IPs) BEFORE installing split-mask hijack routes.
-	for _, r := range buildWindowsBypassRoutes(cfg, phys4, phys6) {
-		if err := t.routeOps.CreateRoute(r); err == nil {
-			t.routes = append(t.routes, r)
+	criticalBypass := criticalTunnelBypassSet(cfg)
+	for cidr := range criticalBypass {
+		pfx, err := netip.ParsePrefix(cidr)
+		if err != nil {
+			continue
 		}
+		if pfx.Addr().Is4() && (!phys4.nextHop.IsValid() || phys4.luid == 0) {
+			log.Printf("platform: WARNING cannot install critical IPv4 tunnel bypass route %s: physical IPv4 gateway unavailable", cidr)
+		} else if pfx.Addr().Is6() && (!phys6.nextHop.IsValid() || phys6.luid == 0) {
+			log.Printf("platform: WARNING cannot install critical IPv6 tunnel bypass route %s: physical IPv6 gateway unavailable", cidr)
+		}
+	}
+
+	for _, r := range buildWindowsBypassRoutes(cfg, phys4, phys6) {
+		if err := t.routeOps.CreateRoute(r); err != nil {
+			if criticalBypass[r.CIDR] {
+				log.Printf("platform: ERROR failed to install critical tunnel bypass route %s via %s (luid=%d): %v; rolling back to prevent TUN self-loop",
+					r.CIDR, r.NextHop, r.InterfaceLUID, err)
+				_ = t.cleanupRoutesLocked()
+				return fmt.Errorf("platform: install critical tunnel bypass route %s: %w", r.CIDR, err)
+			}
+			log.Printf("platform: WARNING failed to install bypass route %s via %s (luid=%d): %v",
+				r.CIDR, r.NextHop, r.InterfaceLUID, err)
+			continue
+		}
+		t.routes = append(t.routes, r)
 	}
 
 	// Install split-mask default hijack routes atomically (rollback all on error).
@@ -1165,7 +1211,9 @@ func (t *WindowsTunDevice) persistStateLocked() {
 		st.PrevIPv6Gateway = t.prevGW6.nextHop.String()
 		st.PrevIPv6LUID = t.prevGW6.luid
 	}
-	_ = saveWindowsRouteState(t.statePath, st)
+	if err := saveWindowsRouteState(t.statePath, st); err != nil {
+		log.Printf("platform: WARNING failed to persist route state to %s: %v", t.statePath, err)
+	}
 }
 
 func cleanupStaleWindowsRouteState(statePath string, ops windowsRouteOps) {
@@ -1180,7 +1228,9 @@ func cleanupStaleWindowsRouteState(statePath string, ops windowsRouteOps) {
 		return
 	}
 	for i := len(st.Routes) - 1; i >= 0; i-- {
-		_ = ops.DeleteRoute(st.Routes[i])
+		if err := ops.DeleteRoute(st.Routes[i]); err != nil {
+			log.Printf("platform: WARNING failed to delete stale route %s: %v", st.Routes[i].CIDR, err)
+		}
 	}
 	_ = os.Remove(statePath)
 }

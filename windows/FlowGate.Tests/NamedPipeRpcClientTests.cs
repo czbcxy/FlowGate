@@ -1,4 +1,5 @@
 using System.IO.Pipes;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using FlowGate.Core.Models;
@@ -251,5 +252,170 @@ public sealed class NamedPipeRpcClientTests
         await serverTask;
 
         Assert.Equal(FlowGateRpcErrorKind.Timeout, ex.Kind);
+    }
+
+    [Fact]
+    public void WindowsPipeServerAuthenticator_AuthorizesCurrentUserAndLocalSystem_RejectsSpoofedSid()
+    {
+        const string currentSid = "S-1-5-21-100-200-300-1001";
+
+        Assert.True(WindowsPipeServerAuthenticator.IsAuthorizedServerSid(currentSid, currentSid));
+        Assert.True(WindowsPipeServerAuthenticator.IsAuthorizedServerSid(currentSid.ToLowerInvariant(), currentSid));
+        Assert.True(WindowsPipeServerAuthenticator.IsAuthorizedServerSid("S-1-5-18", currentSid));
+        Assert.True(WindowsPipeServerAuthenticator.IsAuthorizedServerSid("s-1-5-18", currentSid));
+
+        Assert.False(WindowsPipeServerAuthenticator.IsAuthorizedServerSid("S-1-5-21-999-999-999-6666", currentSid));
+        Assert.False(WindowsPipeServerAuthenticator.IsAuthorizedServerSid("S-1-1-0", currentSid));
+        Assert.False(WindowsPipeServerAuthenticator.IsAuthorizedServerSid("", currentSid));
+        Assert.False(WindowsPipeServerAuthenticator.IsAuthorizedServerSid(null, currentSid));
+    }
+
+    [Fact]
+    public async Task RealNamedPipe_NativeGetNamedPipeServerProcessIdAndTokenUser_SucceedsForCurrentUser()
+    {
+        var pipeName = UniquePipeName("native-auth");
+        uint observedPid = 0;
+        string? observedSid = null;
+
+        var spyAuth = new WindowsPipeServerAuthenticator(
+            resolveServerProcessId: handle =>
+            {
+                observedPid = WindowsPipeServerAuthenticator.GetServerProcessIdNative(handle);
+                return observedPid;
+            },
+            resolveProcessUserSid: pid =>
+            {
+                observedSid = WindowsPipeServerAuthenticator.GetProcessUserSidNative(pid);
+                return observedSid;
+            });
+
+        var client = new NamedPipeRpcClient($@"\\.\pipe\{pipeName}", spyAuth);
+
+        var serverTask = Task.Run(async () =>
+        {
+            await using var server = new NamedPipeServerStream(
+                pipeName,
+                PipeDirection.InOut,
+                1,
+                PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous);
+
+            await server.WaitForConnectionAsync();
+            using var reader = new StreamReader(server, Utf8NoBom, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+            var reqLine = await reader.ReadLineAsync();
+            Assert.NotNull(reqLine);
+
+            using var reqDoc = JsonDocument.Parse(reqLine!);
+            var reqId = reqDoc.RootElement.GetProperty("id").GetString();
+            var reply = new
+            {
+                id = reqId,
+                ok = true,
+                result = new { running = true, mode = "local_gateway", profile_name = "NativeAuthOK" }
+            };
+            var payload = Utf8NoBom.GetBytes(JsonSerializer.Serialize(reply) + "\n");
+            await server.WriteAsync(payload);
+            await server.FlushAsync();
+        });
+
+        var status = await client.GetStatusAsync();
+        await serverTask;
+
+        using var identity = WindowsIdentity.GetCurrent();
+        Assert.Equal((uint)Environment.ProcessId, observedPid);
+        Assert.Equal(identity.User?.Value, observedSid, ignoreCase: true);
+        Assert.Equal("NativeAuthOK", status.ProfileName);
+    }
+
+    [Fact]
+    public async Task RealNamedPipe_SpoofedServerSid_RejectsBeforeSendingAnyBytes()
+    {
+        var pipeName = UniquePipeName("spoof-rpc");
+        var bytesReceivedBySquatter = 0;
+
+        var spoofAuth = new WindowsPipeServerAuthenticator(
+            resolveServerProcessId: handle => WindowsPipeServerAuthenticator.GetServerProcessIdNative(handle),
+            resolveProcessUserSid: _ => "S-1-5-21-999-999-999-6666",
+            resolveCurrentUserSid: () => "S-1-5-21-100-200-300-1001");
+
+        var client = new NamedPipeRpcClient($@"\\.\pipe\{pipeName}", spoofAuth);
+
+        var serverTask = Task.Run(async () =>
+        {
+            await using var server = new NamedPipeServerStream(
+                pipeName,
+                PipeDirection.InOut,
+                1,
+                PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous);
+
+            await server.WaitForConnectionAsync();
+            var buf = new byte[4096];
+            while (true)
+            {
+                var n = await server.ReadAsync(buf);
+                if (n == 0)
+                {
+                    break;
+                }
+                bytesReceivedBySquatter += n;
+            }
+        });
+
+        // Attempt to send a credential-bearing RPC (import_subscription); client must abort with 0 bytes written.
+        var ex = await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
+            client.ImportSubscriptionAsync(new ImportSubscriptionRequest
+            {
+                Url = "https://secret.example.com/sub?token=super-secret-token",
+            }));
+
+        await serverTask;
+
+        Assert.Equal(0, bytesReceivedBySquatter);
+        Assert.Contains("S-1-5-21-999-999-999-6666", ex.Message);
+    }
+
+    [Fact]
+    public async Task RealNamedPipe_SpoofedServerOnStreamTraffic_RejectsWithZeroBytesWritten()
+    {
+        var pipeName = UniquePipeName("spoof-stream");
+        var bytesReceivedBySquatter = 0;
+
+        var failingAuth = new WindowsPipeServerAuthenticator(
+            resolveServerProcessId: _ => throw new UnauthorizedAccessException("simulated PID lookup failure"));
+
+        var client = new NamedPipeRpcClient($@"\\.\pipe\{pipeName}", failingAuth);
+
+        var serverTask = Task.Run(async () =>
+        {
+            await using var server = new NamedPipeServerStream(
+                pipeName,
+                PipeDirection.InOut,
+                1,
+                PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous);
+
+            await server.WaitForConnectionAsync();
+            var buf = new byte[1024];
+            while (true)
+            {
+                var n = await server.ReadAsync(buf);
+                if (n == 0)
+                {
+                    break;
+                }
+                bytesReceivedBySquatter += n;
+            }
+        });
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(async () =>
+        {
+            await foreach (var _ in client.StreamTrafficAsync())
+            {
+            }
+        });
+
+        await serverTask;
+        Assert.Equal(0, bytesReceivedBySquatter);
     }
 }

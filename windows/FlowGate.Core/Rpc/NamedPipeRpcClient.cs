@@ -1,10 +1,12 @@
 using System.IO.Pipes;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using FlowGate.Core.Models;
+using Microsoft.Win32.SafeHandles;
 
 namespace FlowGate.Core.Rpc;
 
@@ -61,6 +63,282 @@ public static class PipeNameHelper
 }
 
 /// <summary>
+/// Authenticates the remote Named Pipe server process identity immediately after
+/// <see cref="NamedPipeClientStream.ConnectAsync(CancellationToken)"/> completes
+/// and strictly BEFORE any RPC request bytes or credentials are transmitted.
+/// </summary>
+public interface IPipeServerAuthenticator
+{
+    void AuthenticateServer(NamedPipeClientStream pipe, string pipePath);
+}
+
+/// <summary>
+/// Default Windows Named Pipe server-identity verifier protecting against local
+/// Named Pipe squatting:
+/// <list type="number">
+///   <item>Resolves the pipe server PID via kernel32!GetNamedPipeServerProcessId.</item>
+///   <item>Resolves the server process owner SID via OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)
+///         -&gt; OpenProcessToken(TOKEN_QUERY) -&gt; GetTokenInformation(TokenUser) -&gt; ConvertSidToStringSidW.</item>
+///   <item>Authorizes ONLY the current desktop user SID or LocalSystem (S-1-5-18);
+///         any mismatch or lookup failure fails closed with <see cref="UnauthorizedAccessException"/>.</item>
+/// </list>
+/// </summary>
+public sealed class WindowsPipeServerAuthenticator : IPipeServerAuthenticator
+{
+    public const string LocalSystemSid = "S-1-5-18";
+
+    private const uint ProcessQueryLimitedInformation = 0x1000;
+    private const uint TokenQuery = 0x0008;
+    private const int TokenInformationClassTokenUser = 1;
+    private const int ErrorInsufficientBuffer = 122;
+
+    public static WindowsPipeServerAuthenticator Default { get; } = new();
+
+    private readonly Func<SafePipeHandle, uint> _resolveServerProcessId;
+    private readonly Func<uint, string> _resolveProcessUserSid;
+    private readonly Func<string?> _resolveCurrentUserSid;
+
+    public WindowsPipeServerAuthenticator(
+        Func<SafePipeHandle, uint>? resolveServerProcessId = null,
+        Func<uint, string>? resolveProcessUserSid = null,
+        Func<string?>? resolveCurrentUserSid = null)
+    {
+        _resolveServerProcessId = resolveServerProcessId ?? GetServerProcessIdNative;
+        _resolveProcessUserSid = resolveProcessUserSid ?? GetProcessUserSidNative;
+        _resolveCurrentUserSid = resolveCurrentUserSid ?? GetCurrentUserSidDefault;
+    }
+
+    public static bool IsAuthorizedServerSid(string? serverSid, string? currentUserSid)
+    {
+        if (string.IsNullOrWhiteSpace(serverSid))
+        {
+            return false;
+        }
+
+        var normalizedServer = serverSid.Trim();
+        if (string.Equals(normalizedServer, LocalSystemSid, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(currentUserSid) &&
+            string.Equals(normalizedServer, currentUserSid.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    public void AuthenticateServer(NamedPipeClientStream pipe, string pipePath)
+    {
+        ArgumentNullException.ThrowIfNull(pipe);
+
+        var handle = pipe.SafePipeHandle;
+        if (handle is null || handle.IsInvalid || handle.IsClosed)
+        {
+            throw new UnauthorizedAccessException($"命名管道服务端身份校验失败（{pipePath}）：管道句柄无效或已关闭。");
+        }
+
+        uint serverPid;
+        try
+        {
+            serverPid = _resolveServerProcessId(handle);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new UnauthorizedAccessException(
+                $"命名管道服务端身份校验失败（{pipePath}）：无法获取服务端进程 PID（{ex.Message}）。",
+                ex);
+        }
+
+        if (serverPid == 0)
+        {
+            throw new UnauthorizedAccessException($"命名管道服务端身份校验失败（{pipePath}）：服务端进程 PID 无效（0）。");
+        }
+
+        string serverSid;
+        try
+        {
+            serverSid = _resolveProcessUserSid(serverPid);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new UnauthorizedAccessException(
+                $"命名管道服务端身份校验失败（{pipePath}）：无法解析服务端进程 PID={serverPid} 的用户 SID（{ex.Message}）。",
+                ex);
+        }
+
+        var currentUserSid = _resolveCurrentUserSid();
+        if (!IsAuthorizedServerSid(serverSid, currentUserSid))
+        {
+            throw new UnauthorizedAccessException(
+                $"命名管道服务端身份校验失败（{pipePath}）：服务端 PID={serverPid} 的用户 SID（{serverSid}）" +
+                $"不属于当前用户（{currentUserSid ?? "未知"}）或 LocalSystem（{LocalSystemSid}），已立即断开并拒绝发送任何数据。");
+        }
+    }
+
+    internal static uint GetServerProcessIdNative(SafePipeHandle pipeHandle)
+    {
+        if (!GetNamedPipeServerProcessId(pipeHandle, out var serverPid))
+        {
+            var err = Marshal.GetLastWin32Error();
+            throw new UnauthorizedAccessException($"GetNamedPipeServerProcessId 失败（Win32 错误码 {err}）。");
+        }
+        return serverPid;
+    }
+
+    internal static string GetProcessUserSidNative(uint processId)
+    {
+        var hProcess = OpenProcess(ProcessQueryLimitedInformation, bInheritHandle: false, processId);
+        if (hProcess == IntPtr.Zero)
+        {
+            var err = Marshal.GetLastWin32Error();
+            throw new UnauthorizedAccessException($"OpenProcess(PID={processId}) 失败（Win32 错误码 {err}）。");
+        }
+
+        try
+        {
+            if (!OpenProcessToken(hProcess, TokenQuery, out var hToken) || hToken == IntPtr.Zero)
+            {
+                var err = Marshal.GetLastWin32Error();
+                throw new UnauthorizedAccessException($"OpenProcessToken(PID={processId}) 失败（Win32 错误码 {err}）。");
+            }
+
+            try
+            {
+                _ = GetTokenInformation(hToken, TokenInformationClassTokenUser, IntPtr.Zero, 0, out var needed);
+                var firstErr = Marshal.GetLastWin32Error();
+                if (needed == 0 || firstErr != ErrorInsufficientBuffer)
+                {
+                    throw new UnauthorizedAccessException(
+                        $"GetTokenInformation(TokenUser, size probe) 失败（Win32 错误码 {firstErr}）。");
+                }
+
+                var buffer = Marshal.AllocHGlobal((int)needed);
+                try
+                {
+                    if (!GetTokenInformation(hToken, TokenInformationClassTokenUser, buffer, needed, out _))
+                    {
+                        var err = Marshal.GetLastWin32Error();
+                        throw new UnauthorizedAccessException($"GetTokenInformation(TokenUser) 失败（Win32 错误码 {err}）。");
+                    }
+
+                    var tokenUser = Marshal.PtrToStructure<TokenUser>(buffer);
+                    if (tokenUser.User.Sid == IntPtr.Zero)
+                    {
+                        throw new UnauthorizedAccessException("GetTokenInformation(TokenUser) 返回空 SID 指针。");
+                    }
+
+                    if (!ConvertSidToStringSidW(tokenUser.User.Sid, out var sidStringPtr) || sidStringPtr == IntPtr.Zero)
+                    {
+                        var err = Marshal.GetLastWin32Error();
+                        throw new UnauthorizedAccessException($"ConvertSidToStringSidW 失败（Win32 错误码 {err}）。");
+                    }
+
+                    try
+                    {
+                        var sid = Marshal.PtrToStringUni(sidStringPtr)?.Trim();
+                        if (string.IsNullOrEmpty(sid))
+                        {
+                            throw new UnauthorizedAccessException("ConvertSidToStringSidW 返回空字符串。");
+                        }
+                        return sid;
+                    }
+                    finally
+                    {
+                        _ = LocalFree(sidStringPtr);
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+            finally
+            {
+                _ = CloseHandle(hToken);
+            }
+        }
+        finally
+        {
+            _ = CloseHandle(hProcess);
+        }
+    }
+
+    private static string? GetCurrentUserSidDefault()
+    {
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            return identity.User?.Value?.Trim();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SidAndAttributes
+    {
+        public IntPtr Sid;
+        public uint Attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TokenUser
+    {
+        public SidAndAttributes User;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint serverProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(
+        uint dwDesiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
+        uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(
+        IntPtr processHandle,
+        uint desiredAccess,
+        out IntPtr tokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetTokenInformation(
+        IntPtr tokenHandle,
+        int tokenInformationClass,
+        IntPtr tokenInformation,
+        uint tokenInformationLength,
+        out uint returnLength);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ConvertSidToStringSidW(IntPtr pSid, out IntPtr stringSid);
+}
+
+/// <summary>
 /// Pure .NET 8 Windows Named Pipe NDJSON RPC client communicating with flowgated.exe.
 /// Wire format: UTF-8 (no BOM) JSON line terminated by LF ('\n').
 /// </summary>
@@ -70,6 +348,7 @@ public sealed class NamedPipeRpcClient : IFlowGateRpcClient
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
     private readonly object _pipeLock = new();
+    private readonly IPipeServerAuthenticator _serverAuthenticator;
     private string _pipePath;
     private long _sequence;
 
@@ -93,11 +372,12 @@ public sealed class NamedPipeRpcClient : IFlowGateRpcClient
         }
     }
 
-    public NamedPipeRpcClient(string? pipePath = null)
+    public NamedPipeRpcClient(string? pipePath = null, IPipeServerAuthenticator? serverAuthenticator = null)
     {
         _pipePath = string.IsNullOrWhiteSpace(pipePath)
             ? PipeNameHelper.GetDefaultUserPipePath()
             : pipePath;
+        _serverAuthenticator = serverAuthenticator ?? WindowsPipeServerAuthenticator.Default;
     }
 
     private string NextRequestId()
@@ -173,6 +453,7 @@ public sealed class NamedPipeRpcClient : IFlowGateRpcClient
         timeoutCts.CancelAfter(effectiveTimeout);
         var ct = timeoutCts.Token;
 
+        var serverAuthFailed = false;
         try
         {
             await using var pipe = new NamedPipeClientStream(
@@ -183,6 +464,17 @@ public sealed class NamedPipeRpcClient : IFlowGateRpcClient
                 impersonationLevel: TokenImpersonationLevel.Identification);
 
             await pipe.ConnectAsync(ct).ConfigureAwait(false);
+            try
+            {
+                _serverAuthenticator.AuthenticateServer(pipe, PipePath);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                serverAuthFailed = true;
+                await pipe.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+
             await pipe.WriteAsync(payload, ct).ConfigureAwait(false);
             await pipe.FlushAsync(ct).ConfigureAwait(false);
 
@@ -197,6 +489,10 @@ public sealed class NamedPipeRpcClient : IFlowGateRpcClient
             return DecodeResponseLine<TResult>(line, method);
         }
         catch (FlowGateRpcException)
+        {
+            throw;
+        }
+        catch (UnauthorizedAccessException) when (serverAuthFailed)
         {
             throw;
         }
@@ -432,6 +728,15 @@ public sealed class NamedPipeRpcClient : IFlowGateRpcClient
             try
             {
                 await pipe.ConnectAsync(connectCts.Token).ConfigureAwait(false);
+                try
+                {
+                    _serverAuthenticator.AuthenticateServer(pipe, PipePath);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    await pipe.DisposeAsync().ConfigureAwait(false);
+                    throw;
+                }
                 await pipe.WriteAsync(payload, connectCts.Token).ConfigureAwait(false);
                 await pipe.FlushAsync(connectCts.Token).ConfigureAwait(false);
             }

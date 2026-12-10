@@ -126,4 +126,82 @@ public sealed class DaemonServiceCoordinatorTests
         Assert.True(failed.RequiresBanner);
         Assert.Contains("SCM handle failed", failed.DetailMessage);
     }
+
+    [Fact]
+    public async Task TransitionFromForeignUserDaemon_WaitsOver8SecondsUntilPipeReleased_ThenStartsService()
+    {
+        var now = new DateTimeOffset(2026, 12, 10, 12, 0, 0, TimeSpan.Zero);
+        var elapsed = TimeSpan.Zero;
+        var shutdownCalled = false;
+        var pipeOccupied = true;
+
+        var backend = new FakeServiceBackend { QueryStatus = ServiceBackendStatus.Stopped };
+        var coord = new DaemonServiceCoordinator(
+            backend,
+            resolveDaemonExecutablePath: () => @"C:\Program Files\FlowGate\flowgated.exe",
+            resolveCurrentUserSid: () => "S-1-5-21-1-2-3-1001",
+            clock: () => now,
+            delayAsync: (step, _) =>
+            {
+                now += step;
+                elapsed += step;
+                // Simulate a slow foreign user-mode flowgated.exe taking 9 seconds (> 8s) to release the pipe.
+                if (shutdownCalled && elapsed >= TimeSpan.FromSeconds(9))
+                {
+                    pipeOccupied = false;
+                }
+                return Task.CompletedTask;
+            });
+
+        Assert.True(DaemonServiceCoordinator.DefaultPipeReleaseTimeout > TimeSpan.FromSeconds(8));
+
+        var snap = await coord.TransitionFromUserDaemonToServiceAsync(
+            isPipeOccupiedAsync: _ => Task.FromResult(pipeOccupied),
+            shutdownExistingDaemonAsync: _ =>
+            {
+                shutdownCalled = true;
+                return Task.CompletedTask;
+            });
+
+        Assert.True(shutdownCalled);
+        Assert.True(elapsed >= TimeSpan.FromSeconds(9), $"Expected coordinator to wait >= 9s, waited {elapsed}");
+        Assert.Equal(ElevatedServiceAction.Start, backend.LastAction);
+        Assert.Equal(DaemonServiceState.Running, snap.State);
+    }
+
+    [Fact]
+    public async Task TransitionFromForeignUserDaemon_PipeStaysOccupiedPastTimeout_AbortsWithoutStartingService()
+    {
+        var now = new DateTimeOffset(2026, 12, 10, 12, 0, 0, TimeSpan.Zero);
+        var elapsed = TimeSpan.Zero;
+        var shutdownCalls = 0;
+
+        var backend = new FakeServiceBackend { QueryStatus = ServiceBackendStatus.NotInstalled };
+        var coord = new DaemonServiceCoordinator(
+            backend,
+            resolveDaemonExecutablePath: () => @"C:\Program Files\FlowGate\flowgated.exe",
+            resolveCurrentUserSid: () => "S-1-5-21-1-2-3-1001",
+            clock: () => now,
+            delayAsync: (step, _) =>
+            {
+                now += step;
+                elapsed += step;
+                return Task.CompletedTask;
+            });
+
+        var snap = await coord.TransitionFromUserDaemonToServiceAsync(
+            isPipeOccupiedAsync: _ => Task.FromResult(true),
+            shutdownExistingDaemonAsync: _ =>
+            {
+                shutdownCalls++;
+                return Task.CompletedTask;
+            });
+
+        Assert.Equal(1, shutdownCalls);
+        Assert.True(elapsed >= TimeSpan.FromSeconds(10), $"Expected full 10s (> 8s) wait, waited {elapsed}");
+        Assert.Null(backend.LastAction); // Must NEVER blindly invoke SCM install/start!
+        Assert.Equal(DaemonServiceState.Failed, snap.State);
+        Assert.Contains("超时", snap.DetailMessage);
+        Assert.Contains("flowgated.exe", snap.DetailMessage);
+    }
 }
