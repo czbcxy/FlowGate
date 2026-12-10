@@ -207,6 +207,10 @@ func (c *vlessConn) Read(p []byte) (int, error) {
 		}
 		c.respConsumed = true
 	}
+	// The mutex guards only the one-shot header consumption; after respConsumed
+	// flips true the bare Conn.Read is intentionally lock-free — net.Conn
+	// already permits concurrent readers, and once the header is gone every Read
+	// is a plain stream read.
 	c.readMu.Unlock()
 	return c.Conn.Read(p)
 }

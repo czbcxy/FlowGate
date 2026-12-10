@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -851,5 +852,151 @@ func TestVMessAEADEndToEnd(t *testing.T) {
 				t.Fatalf("server decoded target %+v, want %+v", gotTarget, wantTarget)
 			}
 		})
+	}
+}
+
+// ssWriteRawChunk encrypts one SS AEAD length+payload pair with a fresh salt and
+// writes salt+encLen+encPayload onto w (test server side). Runs off-test
+// goroutine, so it returns errors instead of calling t.Fatal.
+func ssWriteRawChunk(w io.Writer, spec ssCipherSpec, masterKey []byte, lenVal uint16, payload []byte) error {
+	salt := make([]byte, spec.saltSize)
+	_, _ = io.ReadFull(rand.Reader, salt)
+	subkey, err := deriveSSSubkey(masterKey, salt, spec.keySize)
+	if err != nil {
+		return err
+	}
+	aead, err := spec.newAEAD(subkey)
+	if err != nil {
+		return err
+	}
+	nonce := make([]byte, aead.NonceSize())
+	var lp [2]byte
+	binary.BigEndian.PutUint16(lp[:], lenVal)
+	var out bytes.Buffer
+	out.Write(salt)
+	out.Write(aead.Seal(nil, nonce, lp[:], nil))
+	incrementLittleEndianNonce(nonce)
+	if len(payload) > 0 {
+		out.Write(aead.Seal(nil, nonce, payload, nil))
+	}
+	_, err = w.Write(out.Bytes())
+	return err
+}
+
+// P2 regression: a decrypted SS AEAD length field >0x3FFF must be rejected,
+// not silently masked down to a smaller length.
+func TestSSStreamRejectsOverLengthChunk(t *testing.T) {
+	spec, err := lookupSSCipher("aes-256-gcm")
+	if err != nil {
+		t.Fatalf("lookupSSCipher: %v", err)
+	}
+	masterKey := evpBytesToKey("ss-overlen-pw", spec.keySize)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	go func() {
+		defer c2.Close()
+		_ = ssWriteRawChunk(c2, spec, masterKey, ssMaxChunkPayload+1, []byte("x"))
+	}()
+
+	conn := &ssStreamConn{Conn: c1, spec: spec, masterKey: masterKey}
+	_, err = conn.Read(make([]byte, 256))
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected over-length error, got %v", err)
+	}
+}
+
+// P2: a zero-length SS AEAD chunk maps to io.EOF (documented spec semantics).
+func TestSSStreamZeroLengthChunkIsEOF(t *testing.T) {
+	spec, err := lookupSSCipher("aes-256-gcm")
+	if err != nil {
+		t.Fatalf("lookupSSCipher: %v", err)
+	}
+	masterKey := evpBytesToKey("ss-eof-pw", spec.keySize)
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	go func() {
+		defer c2.Close()
+		_ = ssWriteRawChunk(c2, spec, masterKey, 0, nil)
+	}()
+
+	conn := &ssStreamConn{Conn: c1, spec: spec, masterKey: masterKey}
+	if _, err := conn.Read(make([]byte, 64)); err != io.EOF {
+		t.Fatalf("expected io.EOF, got %v", err)
+	}
+}
+
+type mockUDPConn struct {
+	pkt       []byte
+	delivered int
+}
+
+func (m *mockUDPConn) WriteToAddr(p []byte, _ Addr) (int, error) { return len(p), nil }
+func (m *mockUDPConn) ReadFromAddr(buf []byte) (int, Addr, error) {
+	if m.delivered > 0 {
+		return 0, Addr{}, io.EOF
+	}
+	m.delivered++
+	return copy(buf, m.pkt), Addr{}, nil
+}
+func (m *mockUDPConn) SetDeadline(time.Time) error { return nil }
+func (m *mockUDPConn) Close() error                { return nil }
+
+// P2 regression: an SS UDP payload larger than the caller's buffer must error
+// instead of silently truncating.
+func TestSSUDPRejectsOversizedPayload(t *testing.T) {
+	spec, err := lookupSSCipher("chacha20-poly1305")
+	if err != nil {
+		t.Fatalf("lookupSSCipher: %v", err)
+	}
+	masterKey := evpBytesToKey("ss-udp-oversize", spec.keySize)
+
+	// Build a valid packet: salt + AEAD(addr + oversized payload).
+	salt := make([]byte, spec.saltSize)
+	_, _ = io.ReadFull(rand.Reader, salt)
+	subkey, err := deriveSSSubkey(masterKey, salt, spec.keySize)
+	if err != nil {
+		t.Fatalf("deriveSSSubkey: %v", err)
+	}
+	aead, err := spec.newAEAD(subkey)
+	if err != nil {
+		t.Fatalf("newAEAD: %v", err)
+	}
+	src := Addr{Host: "9.9.9.9", IP: netip.MustParseAddr("9.9.9.9"), Port: 443}
+	addrBytes, err := encodeSOCKS5Addr(src)
+	if err != nil {
+		t.Fatalf("encodeSOCKS5Addr: %v", err)
+	}
+	plain := append(addrBytes, make([]byte, 1100)...) // 1100-byte payload
+	zeroNonce := make([]byte, aead.NonceSize())
+	pkt := aead.Seal(salt, zeroNonce, plain, nil)
+
+	u := &ssUDPConn{udp: &mockUDPConn{pkt: pkt}, spec: spec, masterKey: masterKey}
+	_, _, err = u.ReadFromAddr(make([]byte, 1024))
+	if err == nil || !strings.Contains(err.Error(), "exceeds read buffer") {
+		t.Fatalf("expected oversize error, got %v", err)
+	}
+}
+
+// P2 regression: CRLF inside custom WS headers must be rejected before the
+// HTTP upgrade request is written.
+func TestWSTransportRejectsCRLFInHeaders(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	for _, headers := range []map[string]string{
+		{"X-Token": "ok\r\nX-Injected: evil"},
+		{"X-Bad\r\nName": "v"},
+	} {
+		_, err := upgradeWebSocket(context.Background(), c1, "example.com:443", false, &config.TransportConfig{
+			Type:    config.TransportWS,
+			Path:    "/p",
+			Headers: headers,
+		})
+		if err == nil || !strings.Contains(err.Error(), "换行") {
+			t.Fatalf("headers=%v: expected CRLF rejection, got %v", headers, err)
+		}
 	}
 }

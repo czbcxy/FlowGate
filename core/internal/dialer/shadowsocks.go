@@ -333,7 +333,12 @@ func (c *ssStreamConn) Read(p []byte) (int, error) {
 	}
 	incrementLittleEndianNonce(c.rNonce)
 
-	payloadLen := int(binary.BigEndian.Uint16(lenPlain)) & ssMaxChunkPayload
+	payloadLen := int(binary.BigEndian.Uint16(lenPlain))
+	if payloadLen > ssMaxChunkPayload {
+		return 0, fmt.Errorf("shadowsocks chunk length %d exceeds max %d", payloadLen, ssMaxChunkPayload)
+	}
+	// The SS AEAD spec has no empty data frame; a zero-length chunk cannot carry
+	// data, so treat it as end-of-stream instead of looping on it forever.
 	if payloadLen == 0 {
 		return 0, io.EOF
 	}
@@ -422,8 +427,12 @@ func (u *ssUDPConn) ReadFromAddr(buf []byte) (int, Addr, error) {
 	if err != nil {
 		return 0, Addr{}, err
 	}
-	copied := copy(buf, plain[hdrLen:])
-	return copied, src, nil
+	payload := plain[hdrLen:]
+	if len(payload) > len(buf) {
+		return 0, Addr{}, fmt.Errorf("shadowsocks udp payload %d bytes exceeds read buffer %d bytes", len(payload), len(buf))
+	}
+	copy(buf, payload)
+	return len(payload), src, nil
 }
 
 func (u *ssUDPConn) SetDeadline(t time.Time) error { return u.udp.SetDeadline(t) }

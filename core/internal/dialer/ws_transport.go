@@ -86,6 +86,17 @@ func upgradeWebSocket(
 		path = "/" + path
 	}
 
+	// Reject CR/LF in custom headers before they reach the HTTP upgrade request
+	// (gorilla writes them verbatim into the handshake — an injection vector).
+	for k, v := range tr.Headers {
+		if strings.ContainsAny(k, "\r\n") {
+			return nil, fmt.Errorf("WebSocket 自定义头部名 %q 含非法换行符", k)
+		}
+		if strings.ContainsAny(v, "\r\n") {
+			return nil, fmt.Errorf("WebSocket 自定义头部 %q 的值含非法换行符", k)
+		}
+	}
+
 	hostHeader := strings.TrimSpace(tr.Host)
 	if hostHeader == "" && tr.Headers != nil {
 		for k, v := range tr.Headers {
@@ -137,6 +148,7 @@ func upgradeWebSocket(
 	if err != nil {
 		return nil, fmt.Errorf("ws handshake (%s): %w", u.String(), err)
 	}
+	ws.SetReadLimit(4 * 1024 * 1024) // 4 MiB max WS message; proxy chunks are ≤16 KiB
 	return &wsNetConn{ws: ws}, nil
 }
 

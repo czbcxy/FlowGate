@@ -362,13 +362,18 @@ type vmessConn struct {
 	writeMu sync.Mutex
 	wAEAD   cipher.AEAD
 	wMask   sha3.ShakeHash
-	wCount  uint16
+	// wCount is the 16-bit chunk counter embedded in each AEAD nonce. It wraps
+	// after 2^16 chunks (~1 GiB at the 16 KiB chunk size). The VMess spec gives
+	// the counter only 16 bits with no mid-stream rekey, so a single connection
+	// exceeding that would reuse nonces under the same key — the caller is
+	// expected to rotate (re-dial) long-lived streams rather than run past it.
+	wCount uint16
 
 	readMu       sync.Mutex
 	respConsumed bool
 	rAEAD        cipher.AEAD
 	rMask        sha3.ShakeHash
-	rCount       uint16
+	rCount       uint16 // see wCount: 16-bit nonce counter, wraps at ~1 GiB
 	rBuf         []byte
 }
 
