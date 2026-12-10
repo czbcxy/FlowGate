@@ -43,6 +43,25 @@ FlowGate 在统一核心引擎 `flowgated` 内提供两种可热切换的流量�
   - 仅在用户主动启用 TUN 挡位时，通过系统管理员授权将内置 `flowgated` 安装至 `/Library/PrivilegedHelperTools/local.flowgate.daemon` 并注册 `LaunchDaemon`。
   - 控制通道 `/var/run/flowgate.sock` 强制 `0660` 权限，并在内核侧通过 macOS `LOCAL_PEERCRED` 校验对端 UID，拒绝其他本地用户进程接入。
 - **配置合规**：仅采用自研声明式 JSON Schema v1.0（参见 `spec/flowgate-config.schema.json`），支持原生 JSON 导入导出。
+- **断网自救兜底**：接管系统网络前自动快照代理/DNS/默认路由基线；App 内置「紧急恢复网络」按钮与可双击的 `network-emergency-restore.command` 脚本，即使完全断网也能一键还原（详见下节）。
+
+---
+
+## 网络故障自救（断网时怎么恢复）
+
+FlowGate 的系统代理或 TUN 接管万一异常导致断网、App 无法正常工作时，有两种一键恢复方式：
+
+- **App 内一键恢复**：`设置 → 网络故障自救 → 「紧急恢复网络」`，确认后以一次管理员授权执行恢复逻辑（与下方脚本完全相同）；执行期间 FlowGate 会随之退出，这是预期行为。
+- **手动双击脚本**：打开访达进入 `~/Applications`，双击 `FlowGate-网络紧急恢复.command`（App 每次启动都会自动同步该脚本副本；仓库内源文件为 `scripts/network-emergency-restore.command`，也随打包放入 `FlowGate.app/Contents/Resources/`）。
+
+脚本会做四件事，全程中文提示且幂等（可重复运行）：
+
+1. 停止 FlowGate App / flowgated 残留进程（含 bootout 特权 Helper）；
+2. 若存在接管前快照（`~/Library/Application Support/FlowGate/network-snapshot.json`），逐网络服务还原 HTTP/HTTPS/SOCKS 代理与 DNS；没有快照则保守兜底——仅关闭指向 `127.*`/`::1`/`localhost` 的本机代理，绝不误伤用户自有代理；
+3. 按引擎路由状态文件（`flowgate-routes*.json`）逐条删除残留路由，并兜底清理 `0.0.0.0/1`、`128.0.0.0/1`、`::/1`、`8000::/1` 劫持项与残留 utun；
+4. 执行 `dscacheutil -flushcache` 与 `killall -HUP mDNSResponder` 刷新 DNS 缓存。
+
+完成后脚本会提示验证方式：`ping -c 3 223.5.5.5`（连通性）、`ping -c 3 www.baidu.com`（DNS 解析）、浏览器打开网页。脚本只依赖 macOS 自带工具（networksetup/route/plutil/launchctl，`plutil -extract` 需 macOS 12+），断网环境下可正常运行；部分步骤需要管理员权限（终端中输一次密码或 App 内弹窗授权）。改动面与快照格式详见 `docs/emergency-restore.md`。
 
 ---
 
@@ -115,9 +134,13 @@ flowgate/
 │   ├── FlowGateApp/              # SwiftUI 单窗口 6 页主界面（含订阅卡片与测速）、1Hz 实时流向时间线、实时 MenuBarExtra
 │   ├── FlowGateTests/            # 跨语言 Go flowgated 真实 RPC 集成测试与单测
 │   └── Resources/AppIcon.icns    # 原创几何分流棱镜应用图标
+├── docs/
+│   └── emergency-restore.md      # 系统状态改动面清单、基线快照格式与紧急恢复说明
 ├── scripts/
 │   ├── generate-app-icon.swift   # 生成多分辨率 AppIcon.icns
-│   └── build-macos-app.sh        # 全栈 Release 编译、打包 FlowGate.app 与签名校验
+│   ├── build-macos-app.sh        # 全栈 Release 编译、打包 FlowGate.app 与签名校验
+│   ├── network-emergency-restore.command  # 断网自救：一键网络紧急恢复（可双击，随 App 打包）
+│   └── test-network-emergency-restore.sh  # 恢复脚本的离线 mock 测试（语法/dry-run/快照还原/幂等）
 └── spec/
     └── flowgate-config.schema.json
 ```

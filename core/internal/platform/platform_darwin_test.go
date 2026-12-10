@@ -296,3 +296,51 @@ func TestDarwinTunBypassCIDRsStateRecoveryAndIPv6Rollback(t *testing.T) {
 		t.Fatalf("expected IPv6 failure to roll back previously installed routes, got:\n%s", rbJoined)
 	}
 }
+
+// Emergency-restore regression test: the persisted route state must snapshot the
+// pre-takeover default gateways (for the restore script) and be written atomically
+// (no leftover .tmp files, complete JSON) so concurrent readers never see a
+// truncated state file.
+func TestDarwinTunRouteStateSnapshotsPrevGatewaysAtomically(t *testing.T) {
+	stateDir := t.TempDir()
+	statePath := filepath.Join(stateDir, "routes-state.json")
+
+	dev := &DarwinTunDevice{
+		fd:        -1,
+		name:      "utun9",
+		mtu:       1500,
+		statePath: statePath,
+		cmdRunner: func(name string, args ...string) error { return nil },
+	}
+	cfg := TunConfig{
+		InterfaceName: "utun9",
+		MTU:           1500,
+		IPv4CIDR:      "198.18.0.1/15",
+		AutoRoute:     true,
+		BypassRFC1918: false,
+		PhysicalGW4:   "192.168.1.1",
+		PhysicalGW6:   "fe80::1%en0",
+		StatePath:     statePath,
+	}
+	if err := dev.ConfigureRoutes(cfg); err != nil {
+		t.Fatalf("ConfigureRoutes failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("expected persisted route state: %v", err)
+	}
+	var st routeStateFile
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatalf("route state is not complete JSON: %v", err)
+	}
+	if st.PrevIPv4Gateway != "192.168.1.1" || st.PrevIPv6Gateway != "fe80::1%en0" {
+		t.Fatalf("expected prev gateways snapshotted in state file, got %+v", st)
+	}
+	if st.Interface != "utun9" || len(st.Routes) == 0 {
+		t.Fatalf("expected interface+routes in state file, got %+v", st)
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(stateDir, ".flowgate-routes-*.tmp")); len(leftovers) > 0 {
+		t.Fatalf("atomic write left temp files behind: %v", leftovers)
+	}
+}

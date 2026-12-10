@@ -42,6 +42,8 @@ cp "${DIST_DIR}/flowgated" "${MACOS_DIR}/flowgated"
 cp "${DIST_DIR}/flowgate-mcp" "${MACOS_DIR}/flowgate-mcp"
 chmod 755 "${MACOS_DIR}/FlowGate" "${MACOS_DIR}/flowgated" "${MACOS_DIR}/flowgate-mcp"
 cp "${ICNS_PATH}" "${RESOURCES_DIR}/AppIcon.icns"
+cp "${SCRIPT_DIR}/network-emergency-restore.command" "${RESOURCES_DIR}/network-emergency-restore.command"
+chmod 755 "${RESOURCES_DIR}/network-emergency-restore.command"
 
 # Sign bundled flowgated first, then pin its exact SHA-256 digest in Info.plist
 # so PrivilegedHelperManager can verify binary integrity before any elevated install.
@@ -107,4 +109,4 @@ if [[ "${ACTUAL_SHA256}" != "${FLOWGATED_SHA256}" ]]; then
 fi
 
 echo "==> Done! Bundle ready at ${APP_BUNDLE}"
-ls -lh "${MACOS_DIR}/FlowGate" "${MACOS_DIR}/flowgated" "${MACOS_DIR}/flowgate-mcp" "${RESOURCES_DIR}/AppIcon.icns"
+ls -lh "${MACOS_DIR}/FlowGate" "${MACOS_DIR}/flowgated" "${MACOS_DIR}/flowgate-mcp" "${RESOURCES_DIR}/AppIcon.icns" "${RESOURCES_DIR}/network-emergency-restore.command"
