@@ -8,20 +8,34 @@
 package rpc
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
 	"time"
 
 	"github.com/Microsoft/go-winio"
+	"golang.org/x/sys/windows"
 )
 
 // pipePathPrefix is the required prefix for local Named Pipe paths.
 const pipePathPrefix = `\\.\pipe\`
 
+// ErrPipeAlreadyExists indicates another process or listener already holds the
+// Named Pipe endpoint (duplicate instance or pipe-squatting attempt).
+var ErrPipeAlreadyExists = errors.New("rpc: named pipe already exists")
+
 // listenEndpoint creates the Named Pipe listener at s.socketPath with a
-// restricted DACL. The pipe name must live under \\.\pipe\ (config
-// DefaultUserSocketPath returns \\.\pipe\FlowGate-<UserSID>).
+// restricted DACL and strict first-instance exclusivity.
+//
+// Audited against github.com/Microsoft/go-winio@v0.6.4/pipe.go:
+// winio.ListenPipe creates the sentinel first handle via ntdll!NtCreateNamedPipeFile
+// with CreateDisposition = FILE_CREATE (the NT kernel equivalent of Win32
+// FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000), FILE_PIPE_REJECT_REMOTE_CLIENTS,
+// and the restricted SDDL SecurityDescriptor below. Therefore, if another
+// process has already created or squatted the pipe name (even with permissive
+// ACL and PIPE_UNLIMITED_INSTANCES), ListenPipe fails atomically rather than
+// silently attaching a second server instance.
 func (s *Server) listenEndpoint() (net.Listener, error) {
 	if !strings.HasPrefix(s.socketPath, pipePathPrefix) || len(s.socketPath) <= len(pipePathPrefix) {
 		return nil, fmt.Errorf("rpc: invalid named pipe path %q (want %s<name>)", s.socketPath, pipePathPrefix)
@@ -30,9 +44,19 @@ func (s *Server) listenEndpoint() (net.Listener, error) {
 		SecurityDescriptor: pipeSecurityDescriptor(),
 	})
 	if err != nil {
+		if isPipeAlreadyExistsErr(err) {
+			return nil, fmt.Errorf("rpc: listen pipe %s: %w: %w", s.socketPath, ErrPipeAlreadyExists, err)
+		}
 		return nil, fmt.Errorf("rpc: listen pipe %s: %w", s.socketPath, err)
 	}
 	return ln, nil
+}
+
+func isPipeAlreadyExistsErr(err error) bool {
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+		errors.Is(err, windows.ERROR_ALREADY_EXISTS) ||
+		errors.Is(err, windows.ERROR_FILE_EXISTS) ||
+		errors.Is(err, windows.ERROR_PIPE_BUSY)
 }
 
 // cleanupEndpoint is a no-op: Named Pipes live in the kernel namespace and

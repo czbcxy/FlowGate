@@ -13,13 +13,20 @@ package rpc
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 
 	"flowgate.local/core/internal/config"
 	"flowgate.local/core/internal/engine"
@@ -397,4 +404,207 @@ func TestWindowsNamedPipeCrossProcessChildHelper(t *testing.T) {
 	}
 
 	fmt.Printf("CHILD_RPC_OK pid=%d profile=%q matched=%s\n", os.Getpid(), st.ProfileName, exp.MatchedPolicyID)
+}
+
+// TestWindowsNamedPipeRejectsDuplicateAndConcurrentListeners verifies that
+// listenEndpoint enforces strict first-instance exclusivity: a duplicate
+// listener in the same process fails explicitly with ErrPipeAlreadyExists, and
+// under concurrent races at most one listener wins.
+func TestWindowsNamedPipeRejectsDuplicateAndConcurrentListeners(t *testing.T) {
+	pipePath := uniqueTestPipePath("dup")
+	srv1, err := NewServer(nil, pipePath, "0660", nil)
+	if err != nil {
+		t.Fatalf("NewServer 1: %v", err)
+	}
+	ln1, err := srv1.listenEndpoint()
+	if err != nil {
+		t.Fatalf("first listenEndpoint failed: %v", err)
+	}
+	defer ln1.Close()
+
+	srv2, err := NewServer(nil, pipePath, "0660", nil)
+	if err != nil {
+		t.Fatalf("NewServer 2: %v", err)
+	}
+	ln2, err := srv2.listenEndpoint()
+	if err == nil {
+		_ = ln2.Close()
+		t.Fatal("expected second listenEndpoint on existing pipe to fail, got nil error")
+	}
+	if !errors.Is(err, ErrPipeAlreadyExists) {
+		t.Fatalf("expected ErrPipeAlreadyExists on duplicate pipe listen, got: %v", err)
+	}
+
+	// Concurrent race across 8 goroutines on a fresh pipe name: exactly 1 must win.
+	racePipe := uniqueTestPipePath("race")
+	const workers = 8
+	var (
+		wg        sync.WaitGroup
+		mu        sync.Mutex
+		listeners []net.Listener
+		wins      atomic.Int32
+		fails     atomic.Int32
+	)
+	startGate := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			s, serr := NewServer(nil, racePipe, "0660", nil)
+			if serr != nil {
+				fails.Add(1)
+				return
+			}
+			ln, lerr := s.listenEndpoint()
+			if lerr != nil {
+				fails.Add(1)
+				return
+			}
+			wins.Add(1)
+			mu.Lock()
+			listeners = append(listeners, ln)
+			mu.Unlock()
+		}()
+	}
+	close(startGate)
+	wg.Wait()
+	for _, ln := range listeners {
+		_ = ln.Close()
+	}
+	if wins.Load() != 1 || fails.Load() != workers-1 {
+		t.Fatalf("concurrent listen race: wins=%d fails=%d, want wins=1 fails=%d", wins.Load(), fails.Load(), workers-1)
+	}
+}
+
+// TestWindowsNamedPipeRejectsCrossProcessSquatter spawns a separate OS process
+// that pre-creates the Named Pipe using raw Win32 CreateNamedPipeW WITHOUT
+// FILE_FLAG_FIRST_PIPE_INSTANCE, with PIPE_UNLIMITED_INSTANCES and a permissive
+// Everyone DACL (simulating a pipe squatter attempting to let the daemon attach
+// silently as a second instance). Verifies listenEndpoint explicitly rejects
+// the squatted pipe, and succeeds once the squatter releases it.
+func TestWindowsNamedPipeRejectsCrossProcessSquatter(t *testing.T) {
+	pipePath := uniqueTestPipePath("squat")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	cmd := exec.Command(exe, "-test.run=^TestWindowsNamedPipeSquatterChildHelper$")
+	cmd.Env = append(os.Environ(), "FLOWGATE_RPC_SQUAT_PIPE="+pipePath)
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("StdinPipe: %v", err)
+	}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
+	var stderrBuf strings.Builder
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start squatter child: %v", err)
+	}
+	defer func() {
+		_ = stdinPipe.Close()
+		_ = cmd.Wait()
+	}()
+
+	readyCh := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stdoutPipe)
+		for sc.Scan() {
+			line := sc.Text()
+			if strings.Contains(line, "SQUATTER_READY") {
+				readyCh <- line
+				return
+			}
+		}
+		readyCh <- ""
+	}()
+
+	select {
+	case line := <-readyCh:
+		if line == "" {
+			t.Fatalf("squatter child exited before ready; stderr=%s", stderrBuf.String())
+		}
+		t.Logf("squatter child active: %s", line)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for squatter child; stderr=%s", stderrBuf.String())
+	}
+
+	srv, err := NewServer(nil, pipePath, "0660", nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ln, err := srv.listenEndpoint()
+	if err == nil {
+		_ = ln.Close()
+		t.Fatal("SECURITY FAILURE: listenEndpoint silently attached to a pipe squatted by another process!")
+	}
+	if !errors.Is(err, ErrPipeAlreadyExists) {
+		t.Fatalf("expected ErrPipeAlreadyExists when pipe is squatted by another process, got: %v", err)
+	}
+	t.Logf("listenEndpoint properly rejected cross-process squatted pipe: %v", err)
+
+	// Signal squatter child to close its handle and exit, then confirm we can listen cleanly.
+	_ = stdinPipe.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("squatter child exit failed: %v (stderr=%s)", err, stderrBuf.String())
+	}
+
+	lnAfter, err := srv.listenEndpoint()
+	if err != nil {
+		t.Fatalf("listenEndpoint failed after squatter released pipe: %v", err)
+	}
+	_ = lnAfter.Close()
+}
+
+// TestWindowsNamedPipeSquatterChildHelper creates a permissive raw Named Pipe
+// (PIPE_UNLIMITED_INSTANCES, no FILE_FLAG_FIRST_PIPE_INSTANCE) and holds it
+// until stdin is closed.
+func TestWindowsNamedPipeSquatterChildHelper(t *testing.T) {
+	pipePath := strings.TrimSpace(os.Getenv("FLOWGATE_RPC_SQUAT_PIPE"))
+	if pipePath == "" {
+		t.Skip("helper process entrypoint (set FLOWGATE_RPC_SQUAT_PIPE to execute)")
+	}
+
+	const (
+		pipeAccessDuplex       = 0x00000003
+		pipeUnlimitedInstances = 255
+	)
+
+	sd, err := windows.SecurityDescriptorFromString("D:(A;;GA;;;WD)")
+	if err != nil {
+		t.Fatalf("SecurityDescriptorFromString: %v", err)
+	}
+	sa := windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: sd,
+	}
+	namePtr, err := windows.UTF16PtrFromString(pipePath)
+	if err != nil {
+		t.Fatalf("UTF16PtrFromString: %v", err)
+	}
+
+	procCreateNamedPipeW := windows.NewLazySystemDLL("kernel32.dll").NewProc("CreateNamedPipeW")
+	h, _, callErr := procCreateNamedPipeW.Call(
+		uintptr(unsafe.Pointer(namePtr)),
+		pipeAccessDuplex,
+		0, // PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT
+		pipeUnlimitedInstances,
+		4096,
+		4096,
+		0,
+		uintptr(unsafe.Pointer(&sa)),
+	)
+	handle := windows.Handle(h)
+	if handle == windows.InvalidHandle || handle == 0 {
+		t.Fatalf("CreateNamedPipeW failed: %v", callErr)
+	}
+	defer windows.CloseHandle(handle)
+
+	fmt.Printf("SQUATTER_READY pid=%d pipe=%s\n", os.Getpid(), pipePath)
+	_, _ = io.ReadAll(os.Stdin)
 }
