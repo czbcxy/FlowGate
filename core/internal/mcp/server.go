@@ -141,6 +141,10 @@ func (s *Server) handleMessage(line []byte) *jsonRPCResponse {
 		return resultResponse(req.ID, map[string]any{"tools": s.toolDescriptors()})
 	case "tools/call":
 		return s.handleToolsCall(req)
+	case "resources/list":
+		return resultResponse(req.ID, map[string]any{"resources": []any{}})
+	case "prompts/list":
+		return resultResponse(req.ID, map[string]any{"prompts": []any{}})
 	default:
 		return errorResponse(req.ID, codeMethodNotFound, fmt.Sprintf("不支持的方法 %q", req.Method))
 	}

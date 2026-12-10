@@ -420,3 +420,133 @@ func TestStdinEOFExitsCleanly(t *testing.T) {
 		t.Fatal("Serve did not exit on stdin EOF")
 	}
 }
+
+func TestWriteToolsRedactCredentials(t *testing.T) {
+	fullCfg := map[string]any{
+		"tunnels": []map[string]any{
+			{
+				"id": "t1", "name": "node", "type": "trojan", "address": "h:443",
+				"password": "super-secret", "uuid": "uuid-secret-1",
+				"transport": map[string]any{"type": "ws", "headers": map[string]any{"Authorization": "Bearer ws-token"}},
+			},
+		},
+		"subscriptions": []map[string]any{
+			{"id": "s1", "name": "sub", "url": "https://user:pw@sub.example.com/api?token=abc123#frag", "node_count": 1},
+		},
+		"tunnel_groups": []map[string]any{},
+	}
+	importResult := map[string]any{
+		"subscription": map[string]any{"id": "s1", "url": "https://sub.example.com/x?token=tok9", "node_count": 1},
+		"imported_tunnels": []map[string]any{
+			{"id": "t1", "type": "vmess", "address": "n:443", "uuid": "imported-uuid"},
+		},
+		"config": fullCfg,
+	}
+	d := startMockDaemon(t, func(method string, params json.RawMessage) (any, string) {
+		switch method {
+		case "upsert_policy", "delete_subscription":
+			return fullCfg, ""
+		case "import_subscription":
+			return importResult, ""
+		}
+		return nil, "unexpected method " + method
+	})
+	resps := runSession(t, d.path,
+		toolCallLine(1, "flowgate_upsert_policy", `{"policy":{"id":"p1","target":"DIRECT"}}`),
+		toolCallLine(2, "flowgate_delete_subscription", `{"id":"s1"}`),
+		toolCallLine(3, "flowgate_import_subscription", `{"url":"https://sub.example.com/x?token=tok9"}`),
+	)
+	secrets := []string{"super-secret", "uuid-secret-1", "Bearer ws-token", "imported-uuid", "token=abc123", "user:pw", "token=tok9"}
+	for i, raw := range resps {
+		text, isErr := toolText(t, raw)
+		if isErr {
+			t.Fatalf("tool call %d failed: %s", i+1, text)
+		}
+		for _, s := range secrets {
+			if strings.Contains(text, s) {
+				t.Fatalf("tool call %d leaked secret %q in response: %s", i+1, s, text)
+			}
+		}
+		if !strings.Contains(text, `"password": "***"`) && !strings.Contains(text, `"uuid": "***"`) {
+			t.Fatalf("tool call %d: expected masked credential markers, got: %s", i+1, text)
+		}
+	}
+	// Header values and userinfo/query must be masked, host/path preserved.
+	text, _ := toolText(t, resps[0])
+	if !strings.Contains(text, `"Authorization": "***"`) {
+		t.Fatalf("expected masked transport header, got: %s", text)
+	}
+	if !strings.Contains(text, "https://sub.example.com/api") {
+		t.Fatalf("expected masked subscription URL, got: %s", text)
+	}
+}
+
+func TestListSubscriptionsMasksURLSecrets(t *testing.T) {
+	d := startMockDaemon(t, func(method string, params json.RawMessage) (any, string) {
+		if method != "get_config" {
+			return nil, "unexpected method " + method
+		}
+		return map[string]any{
+			"subscriptions": []map[string]any{
+				{"id": "s1", "name": "sub", "url": "https://u:p@sub.example.com/list?token=xyz#f", "node_count": 2},
+			},
+		}, ""
+	})
+	resps := runSession(t, d.path, toolCallLine(1, "flowgate_list_subscriptions", `{}`))
+	text, isErr := toolText(t, resps[0])
+	if isErr {
+		t.Fatalf("list_subscriptions failed: %s", text)
+	}
+	if strings.Contains(text, "token=xyz") || strings.Contains(text, "u:p@") || strings.Contains(text, "#f") {
+		t.Fatalf("subscription URL secrets leaked: %s", text)
+	}
+	if !strings.Contains(text, "https://sub.example.com/list") {
+		t.Fatalf("expected masked URL preserving host/path, got: %s", text)
+	}
+}
+
+func TestUnknownFieldsAndLengthCapsRejected(t *testing.T) {
+	d := startMockDaemon(t, func(method string, params json.RawMessage) (any, string) {
+		return map[string]any{}, ""
+	})
+	longName := strings.Repeat("x", maxToolLabelLen+1)
+	longURL := "https://a.com/" + strings.Repeat("y", maxToolURLLen)
+	resps := runSession(t, d.path,
+		toolCallLine(1, "flowgate_set_enabled", `{"enabled":true,"bogus":1}`),
+		toolCallLine(2, "flowgate_upsert_policy", `{"policy":{"id":"p1","target":"DIRECT","typo_field":1}}`),
+		toolCallLine(3, "flowgate_upsert_policy", `{"policy":{"id":"p1","target":"DIRECT","name":"`+longName+`"}}`),
+		toolCallLine(4, "flowgate_import_subscription", `{"url":"`+longURL+`"}`),
+		toolCallLine(5, "flowgate_diagnose", `{"tunnel_id":"t1","extra":true}`),
+	)
+	if len(resps) != 5 {
+		t.Fatalf("expected 5 responses, got %d", len(resps))
+	}
+	for i, raw := range resps {
+		text, isErr := toolText(t, raw)
+		if !isErr {
+			t.Fatalf("case %d: expected isError, got %s", i+1, text)
+		}
+	}
+	if d.callCount() != 0 {
+		t.Fatalf("invalid args must not reach the daemon, got %d calls", d.callCount())
+	}
+}
+
+func TestResourcesAndPromptsListReturnEmpty(t *testing.T) {
+	resps := runSession(t, "/tmp/fg-mcp-nonexistent-test.sock",
+		`{"jsonrpc":"2.0","id":1,"method":"resources/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"prompts/list"}`,
+	)
+	if len(resps) != 2 {
+		t.Fatalf("expected 2 responses, got %d", len(resps))
+	}
+	for i, want := range []string{`"resources":[]`, `"prompts":[]`} {
+		r := parseResp(t, resps[i])
+		if r.Error != nil {
+			t.Fatalf("case %d: expected empty list, got error %d: %s", i+1, r.Error.Code, r.Error.Message)
+		}
+		if !strings.Contains(string(r.Result), want) {
+			t.Fatalf("case %d: expected %s in result, got %s", i+1, want, r.Result)
+		}
+	}
+}

@@ -1,13 +1,16 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
 	"flowgate.local/core/internal/config"
+	"flowgate.local/core/internal/engine"
 	"flowgate.local/core/internal/platform"
 	"flowgate.local/core/internal/policy"
 )
@@ -69,6 +72,9 @@ func objectSchema(props map[string]any, required ...string) map[string]any {
 func strProp(desc string) map[string]any {
 	return map[string]any{"type": "string", "description": desc}
 }
+func strLenProp(desc string, maxLen int) map[string]any {
+	return map[string]any{"type": "string", "description": desc, "maxLength": maxLen}
+}
 func intProp(desc string) map[string]any {
 	return map[string]any{"type": "integer", "description": desc}
 }
@@ -82,11 +88,27 @@ func strListProp(desc string) map[string]any {
 	return map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": desc}
 }
 
+const (
+	// Free-text argument caps mirrored in the inputSchemas below.
+	maxToolLabelLen   = 512             // names / descriptions
+	maxToolURLLen     = 2048            // subscription URLs
+	maxToolRawTextLen = 4 * 1024 * 1024 // pasted subscription bodies
+)
+
+func checkArgLen(label, s string, max int) error {
+	if len(s) > max {
+		return fmt.Errorf("%s 超出长度上限（%d 字节），收到 %d 字节", label, max, len(s))
+	}
+	return nil
+}
+
 func decodeArgs(args json.RawMessage, v any) error {
 	if len(args) == 0 {
 		return nil
 	}
-	if err := json.Unmarshal(args, v); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(args))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
 		return fmt.Errorf("参数 JSON 解析失败：%w", err)
 	}
 	return nil
@@ -152,7 +174,12 @@ func tools() []*tool {
 				if err := json.Unmarshal(raw, &cfg); err != nil {
 					return nil, err
 				}
-				return map[string]any{"subscriptions": cfg.Subscriptions}, nil
+				subs := make([]config.SubscriptionConfig, len(cfg.Subscriptions))
+				copy(subs, cfg.Subscriptions)
+				for i := range subs {
+					subs[i].URL = maskSubscriptionURL(subs[i].URL)
+				}
+				return map[string]any{"subscriptions": subs}, nil
 			},
 		},
 		{
@@ -251,9 +278,9 @@ func tools() []*tool {
 					"description": "策略对象",
 					"properties": map[string]any{
 						"id":          strProp("策略 ID（同 id 覆盖更新）"),
-						"name":        strProp("策略名称"),
+						"name":        strLenProp("策略名称", maxToolLabelLen),
 						"enabled":     boolProp("是否启用，默认 false 建议显式传 true"),
-						"description": strProp("备注"),
+						"description": strLenProp("备注", maxToolLabelLen),
 						"match":       policyMatchSchema(),
 						"target":      strProp("命中后出口：通道/通道组 ID 或 DIRECT / REJECT"),
 					},
@@ -263,6 +290,7 @@ func tools() []*tool {
 			}, "policy"),
 			rpcMethod:   "upsert_policy",
 			buildParams: buildUpsertPolicyParams,
+			project:     projectConfigRedacted,
 		},
 		{
 			Name:        "flowgate_delete_policy",
@@ -272,20 +300,22 @@ func tools() []*tool {
 			}, "id"),
 			rpcMethod:   "delete_policy",
 			buildParams: buildIDParams("策略"),
+			project:     projectConfigRedacted,
 		},
 		{
 			Name:        "flowgate_import_subscription",
 			Description: "从订阅 URL（或粘贴的节点分享文本）导入节点，自动生成「订阅优选」最低延迟通道组；set_as_default=true 时同时设为默认出口。",
 			InputSchema: objectSchema(map[string]any{
-				"url":            strProp("订阅链接 http(s)://...（与 raw_text 二选一）"),
-				"raw_text":       strProp("节点分享文本：Base64 URI 列表或含 proxies: 的 YAML"),
-				"name":           strProp("订阅显示名，留空自动取"),
+				"url":            strLenProp("订阅链接 http(s)://...（与 raw_text 二选一）", maxToolURLLen),
+				"raw_text":       strLenProp("节点分享文本：Base64 URI 列表或含 proxies: 的 YAML", maxToolRawTextLen),
+				"name":           strLenProp("订阅显示名，留空自动取", maxToolLabelLen),
 				"strategy":       enumProp("自动优选组策略", config.StrategyLowestRTT, config.StrategyFailover, config.StrategyConsistentHash),
 				"set_as_default": boolProp("是否将生成的优选组设为默认出口"),
 			}),
 			rpcMethod:   "import_subscription",
 			timeout:     40 * time.Second,
 			buildParams: buildImportSubscriptionParams,
+			project:     projectSubscriptionImportRedacted,
 		},
 		{
 			Name:        "flowgate_refresh_subscription",
@@ -296,6 +326,7 @@ func tools() []*tool {
 			rpcMethod:   "refresh_subscription",
 			timeout:     40 * time.Second,
 			buildParams: buildIDParams("订阅"),
+			project:     projectSubscriptionImportRedacted,
 		},
 		{
 			Name:        "flowgate_delete_subscription",
@@ -305,6 +336,7 @@ func tools() []*tool {
 			}, "id"),
 			rpcMethod:   "delete_subscription",
 			buildParams: buildIDParams("订阅"),
+			project:     projectConfigRedacted,
 		},
 		{
 			Name:        "flowgate_speedtest",
@@ -321,8 +353,80 @@ func tools() []*tool {
 	}
 }
 
-// projectTunnelsRedacted returns tunnels + groups with credential fields masked
-// so proxy secrets are never exposed to the AI client.
+// redactTunnel masks credential fields in place — proxy secrets must never
+// reach the AI client's context window.
+func redactTunnel(t *config.Tunnel) {
+	if t.Password != "" {
+		t.Password = "***"
+	}
+	if t.UUID != "" {
+		t.UUID = "***"
+	}
+	if t.Transport != nil && len(t.Transport.Headers) > 0 {
+		for k := range t.Transport.Headers {
+			t.Transport.Headers[k] = "***"
+		}
+	}
+}
+
+// maskSubscriptionURL strips userinfo, query and fragment: subscription URLs
+// routinely embed access tokens in them.
+func maskSubscriptionURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	return u.String()
+}
+
+// redactedConfig masks tunnel credentials and subscription-URL secrets in cfg
+// — the uniform projection for write-tool responses that echo config back.
+func redactedConfig(cfg *config.Config) *config.Config {
+	for i := range cfg.Tunnels {
+		redactTunnel(&cfg.Tunnels[i])
+	}
+	for i := range cfg.Subscriptions {
+		cfg.Subscriptions[i].URL = maskSubscriptionURL(cfg.Subscriptions[i].URL)
+	}
+	return cfg
+}
+
+// projectConfigRedacted decodes a full-Config RPC result (returned by write
+// methods like upsert_policy/delete_policy/delete_subscription) and masks
+// credentials before they reach the client.
+func projectConfigRedacted(raw json.RawMessage) (any, error) {
+	var cfg config.Config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, err
+	}
+	return redactedConfig(&cfg), nil
+}
+
+// projectSubscriptionImportRedacted decodes SubscriptionImportResult RPC
+// results (import/refresh_subscription) and masks credentials in both the
+// imported tunnels and the embedded full Config.
+func projectSubscriptionImportRedacted(raw json.RawMessage) (any, error) {
+	var res engine.SubscriptionImportResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, err
+	}
+	for i := range res.ImportedTunnels {
+		redactTunnel(&res.ImportedTunnels[i])
+	}
+	res.Subscription.URL = maskSubscriptionURL(res.Subscription.URL)
+	if res.Config != nil {
+		redactedConfig(res.Config)
+	}
+	return res, nil
+}
+
+// projectTunnelsRedacted returns tunnels + groups with credential fields
+// (password, uuid, transport headers) masked so proxy secrets are never
+// exposed to the AI client.
 func projectTunnelsRedacted(raw json.RawMessage) (any, error) {
 	var cfg config.Config
 	if err := json.Unmarshal(raw, &cfg); err != nil {
@@ -331,12 +435,7 @@ func projectTunnelsRedacted(raw json.RawMessage) (any, error) {
 	tunnels := make([]config.Tunnel, len(cfg.Tunnels))
 	copy(tunnels, cfg.Tunnels)
 	for i := range tunnels {
-		if tunnels[i].Password != "" {
-			tunnels[i].Password = "***"
-		}
-		if tunnels[i].UUID != "" {
-			tunnels[i].UUID = "***"
-		}
+		redactTunnel(&tunnels[i])
 	}
 	return map[string]any{
 		"tunnels":       tunnels,
@@ -479,6 +578,12 @@ func buildUpsertPolicyParams(args json.RawMessage) (any, error) {
 	if strings.TrimSpace(p.Policy.Target) == "" {
 		return nil, fmt.Errorf("策略 %q 缺少必填字段 target", p.Policy.ID)
 	}
+	if err := checkArgLen("policy.name", p.Policy.Name, maxToolLabelLen); err != nil {
+		return nil, err
+	}
+	if err := checkArgLen("policy.description", p.Policy.Description, maxToolLabelLen); err != nil {
+		return nil, err
+	}
 	return map[string]any{"policy": p.Policy, "prepend": p.Prepend}, nil
 }
 
@@ -513,6 +618,15 @@ func buildImportSubscriptionParams(args json.RawMessage) (any, error) {
 	p.URL = strings.TrimSpace(p.URL)
 	if p.URL == "" && strings.TrimSpace(p.RawText) == "" {
 		return nil, errors.New("url 与 raw_text 至少提供一个（订阅链接或节点分享文本）")
+	}
+	if err := checkArgLen("url", p.URL, maxToolURLLen); err != nil {
+		return nil, err
+	}
+	if err := checkArgLen("raw_text", p.RawText, maxToolRawTextLen); err != nil {
+		return nil, err
+	}
+	if err := checkArgLen("name", p.Name, maxToolLabelLen); err != nil {
+		return nil, err
 	}
 	if p.URL != "" && !strings.HasPrefix(p.URL, "http://") && !strings.HasPrefix(p.URL, "https://") {
 		return nil, fmt.Errorf("url 必须是 http(s):// 链接，收到 %q", p.URL)
