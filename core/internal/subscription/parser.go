@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"mime"
 	"net"
 	"net/url"
@@ -149,6 +150,9 @@ func ParseUserInfoHeader(header string) UserInfo {
 		}
 	}
 	info.UsedBytes = info.UploadBytes + info.DownloadBytes
+	if info.UsedBytes < info.UploadBytes { // uint64 overflow — saturate rather than wrap
+		info.UsedBytes = math.MaxUint64
+	}
 	return info
 }
 
@@ -695,7 +699,8 @@ func parseShadowsocksURI(raw string) (*config.Tunnel, *config.UnsupportedNode, e
 		rawUser := rest[:atIdx]
 		hostport = rest[atIdx+1:]
 		if strings.Contains(rawUser, ":") {
-			if unesc, err := url.QueryUnescape(rawUser); err == nil {
+			// PathUnescape (not QueryUnescape): '+' must stay literal in passwords.
+			if unesc, err := url.PathUnescape(rawUser); err == nil {
 				userinfo = unesc
 			} else {
 				userinfo = rawUser
@@ -772,7 +777,7 @@ func parseTrojanURI(raw string) (*config.Tunnel, *config.UnsupportedNode, error)
 	if password == "" {
 		return nil, nil, errors.New("Trojan 链接缺少密码")
 	}
-	host, port, err := splitValidateHostPort(u.Host)
+	host, port, err := splitHostPortOrDefault(u.Host, "443")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -825,7 +830,7 @@ func parseVLESSURI(raw string) (*config.Tunnel, *config.UnsupportedNode, error) 
 	if _, err := config.ParseUUID(uuid); err != nil {
 		return nil, nil, fmt.Errorf("VLESS UUID 无效：%w", err)
 	}
-	host, port, err := splitValidateHostPort(u.Host)
+	host, port, err := splitHostPortOrDefault(u.Host, "443")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -901,6 +906,16 @@ type vmessJSONPayload struct {
 
 func parseVMessURI(raw string) (*config.Tunnel, *config.UnsupportedNode, error) {
 	body := strings.TrimSpace(strings.TrimPrefix(raw, "vmess://"))
+	// vmess://<base64>#name: strip the fragment before base64-decoding.
+	fragName := ""
+	if idx := strings.IndexByte(body, '#'); idx >= 0 {
+		if dec, err := url.QueryUnescape(body[idx+1:]); err == nil {
+			fragName = strings.TrimSpace(dec)
+		} else {
+			fragName = strings.TrimSpace(body[idx+1:])
+		}
+		body = strings.TrimSpace(body[:idx])
+	}
 	if dec, ok := decodeFlexibleBase64(body); ok && bytes.HasPrefix(bytes.TrimSpace(dec), []byte("{")) {
 		var vp vmessJSONPayload
 		if err := json.Unmarshal(dec, &vp); err != nil {
@@ -912,6 +927,9 @@ func parseVMessURI(raw string) (*config.Tunnel, *config.UnsupportedNode, error) 
 		}
 		addr := net.JoinHostPort(strings.TrimSpace(vp.Add), strconv.Itoa(portNum))
 		name := strings.TrimSpace(vp.PS)
+		if name == "" {
+			name = fragName
+		}
 		if name == "" {
 			name = "VMess " + addr
 		}
@@ -1123,6 +1141,29 @@ func parseQueryTransport(q url.Values) (*config.TransportConfig, string) {
 		}, ""
 	}
 	return nil, fmt.Sprintf("传输层 %q 暂未内置直连支持（当前支持 tcp / ws）", trType)
+}
+
+// splitHostPortOrDefault validates host[:port] like splitValidateHostPort but
+// supplies defaultPort when the port is missing (bare hostname, bracketed IPv6
+// literal, or trailing colon).
+func splitHostPortOrDefault(hostport, defaultPort string) (string, string, error) {
+	hostport = strings.TrimSpace(hostport)
+	host, port, err := net.SplitHostPort(hostport)
+	if err != nil {
+		host = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(hostport, "["), "]"))
+		port = defaultPort
+	}
+	if port == "" {
+		port = defaultPort
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1 || p > 65535 {
+		return "", "", fmt.Errorf("无效端口 %q", port)
+	}
+	if strings.TrimSpace(host) == "" {
+		return "", "", errors.New("主机名为空")
+	}
+	return host, port, nil
 }
 
 func splitValidateHostPort(hostport string) (string, string, error) {

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -14,9 +15,64 @@ import (
 )
 
 const (
-	maxSubscriptionBodyBytes = 10 * 1024 * 1024 // 10 MiB safety cap
-	defaultSubscriptionUA    = "FlowGate/0.2.0"
+	maxSubscriptionBodyBytes   = 10 * 1024 * 1024 // 10 MiB safety cap
+	maxSubscriptionHeaderBytes = 256 * 1024       // 256 KiB response header cap
+	maxSubscriptionRedirects   = 5
+	defaultSubscriptionUA      = "FlowGate/0.2.0"
 )
+
+// redirectTargetIsPrivate reports whether the redirect target host is a
+// private/loopback/link-local/unspecified address (SSRF guard). Hostnames are
+// resolved first; any resolved private IP rejects the redirect.
+func redirectTargetIsPrivate(ctx context.Context, hostname string) (bool, error) {
+	hostname = strings.TrimSpace(hostname)
+	if hostname == "" {
+		return true, nil
+	}
+	if ip, err := netip.ParseAddr(strings.Trim(hostname, "[]")); err == nil {
+		return ipIsPrivateOrLocal(ip.Unmap()), nil
+	}
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", hostname)
+	if err != nil {
+		// DNS failure: let the actual request surface its own error.
+		return false, nil
+	}
+	for _, ip := range ips {
+		if nip, ok := netip.AddrFromSlice(ip); ok && ipIsPrivateOrLocal(nip.Unmap()) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func ipIsPrivateOrLocal(ip netip.Addr) bool {
+	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() ||
+		!ip.IsGlobalUnicast()
+}
+
+// subscriptionRedirectCheck limits redirect depth, blocks https->http downgrade
+// and rejects redirects to private/loopback/link-local targets (SSRF guard).
+func subscriptionRedirectCheck(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxSubscriptionRedirects {
+		return fmt.Errorf("订阅重定向次数超过上限（%d 次）", maxSubscriptionRedirects)
+	}
+	prev := via[len(via)-1].URL
+	if prev.Scheme == "https" && req.URL.Scheme != "https" {
+		return fmt.Errorf("订阅重定向被拒绝：不允许 https 降级为 %s", req.URL.Scheme)
+	}
+	if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+		return fmt.Errorf("订阅重定向到不支持的协议 %q", req.URL.Scheme)
+	}
+	blocked, err := redirectTargetIsPrivate(req.Context(), req.URL.Hostname())
+	if err != nil {
+		return fmt.Errorf("解析订阅重定向目标失败：%w", err)
+	}
+	if blocked {
+		return fmt.Errorf("订阅重定向被拒绝：目标 %q 指向内网或本机地址", req.URL.Host)
+	}
+	return nil
+}
 
 // FetchResult bundles HTTP response metadata and parsed nodes for a remote subscription URL.
 type FetchResult struct {
@@ -45,17 +101,19 @@ func Fetch(ctx context.Context, rawURL string, binder platform.SocketBinder, use
 	}
 
 	transport := &http.Transport{
-		Proxy:                 nil, // Always direct via physical uplink to prevent local gateway loops
-		DialContext:           nd.DialContext,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 15 * time.Second,
-		ExpectContinueTimeout: time.Second,
+		Proxy:                  nil, // Always direct via physical uplink to prevent local gateway loops
+		DialContext:            nd.DialContext,
+		TLSHandshakeTimeout:    10 * time.Second,
+		ResponseHeaderTimeout:  15 * time.Second,
+		ExpectContinueTimeout:  time.Second,
+		MaxResponseHeaderBytes: maxSubscriptionHeaderBytes,
 	}
 	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
-		Transport: transport,
-		Timeout:   25 * time.Second,
+		Transport:     transport,
+		Timeout:       25 * time.Second,
+		CheckRedirect: subscriptionRedirectCheck,
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
