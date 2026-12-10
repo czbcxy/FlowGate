@@ -38,8 +38,12 @@ type installedRoute struct {
 }
 
 type routeStateFile struct {
-	Interface string           `json:"interface"`
-	Routes    []installedRoute `json:"routes"`
+	Interface         string           `json:"interface"`
+	PrevIPv4Gateway   string           `json:"prev_ipv4_gateway,omitempty"`
+	PrevIPv4Interface string           `json:"prev_ipv4_interface,omitempty"`
+	PrevIPv6Gateway   string           `json:"prev_ipv6_gateway,omitempty"`
+	PrevIPv6Interface string           `json:"prev_ipv6_interface,omitempty"`
+	Routes            []installedRoute `json:"routes"`
 }
 
 // DefaultTunBypassCIDRs returns the complete RFC 1918, CGNAT (RFC 6598), link-local,
@@ -102,6 +106,10 @@ type DarwinTunDevice struct {
 	routeMu   sync.Mutex
 	routes    []installedRoute
 	statePath string
+	prevGW4   string
+	prevIF4   string
+	prevGW6   string
+	prevIF6   string
 	cmdRunner func(name string, args ...string) error
 }
 
@@ -243,6 +251,20 @@ func (t *DarwinTunDevice) ConfigureRoutes(cfg TunConfig) error {
 	// P1-6: Recover and clean any dirty routes left behind by an abnormal crash/SIGKILL.
 	t.cleanupStaleStateLocked()
 
+	// Snapshot the pre-takeover default gateways into the persisted route state so
+	// the emergency network restore script can verify or reinstate the real
+	// default route after FlowGate's split-mask hijack is torn down.
+	if cfg.PhysicalGW4 != "" {
+		t.prevGW4 = cfg.PhysicalGW4
+	} else {
+		t.prevGW4, t.prevIF4 = detectDefaultGateway4()
+	}
+	if cfg.PhysicalGW6 != "" {
+		t.prevGW6 = cfg.PhysicalGW6
+	} else {
+		t.prevGW6, t.prevIF6 = detectDefaultGateway6()
+	}
+
 	if cfg.IPv4CIDR != "" {
 		pfx, err := netip.ParsePrefix(cfg.IPv4CIDR)
 		if err != nil || !pfx.Addr().Is4() {
@@ -282,11 +304,11 @@ func (t *DarwinTunDevice) ConfigureRoutes(cfg TunConfig) error {
 
 	gw4 := cfg.PhysicalGW4
 	if gw4 == "" {
-		gw4, _ = detectDefaultGateway4()
+		gw4 = t.prevGW4
 	}
 	gw6 := cfg.PhysicalGW6
 	if gw6 == "" {
-		gw6, _ = detectDefaultGateway6()
+		gw6 = t.prevGW6
 	}
 
 	for _, pfx := range bypassPrefixes {
@@ -359,15 +381,41 @@ func (t *DarwinTunDevice) persistStateLocked() {
 		return
 	}
 	st := routeStateFile{
-		Interface: t.name,
-		Routes:    t.routes,
+		Interface:         t.name,
+		PrevIPv4Gateway:   t.prevGW4,
+		PrevIPv4Interface: t.prevIF4,
+		PrevIPv6Gateway:   t.prevGW6,
+		PrevIPv6Interface: t.prevIF6,
+		Routes:            t.routes,
 	}
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(t.statePath), 0750)
-	_ = os.WriteFile(t.statePath, raw, 0600)
+	dir := filepath.Dir(t.statePath)
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		return
+	}
+	// Atomic write (temp file + rename) so a concurrent reader or a mid-write
+	// crash can never observe a truncated route state file.
+	tmp, err := os.CreateTemp(dir, ".flowgate-routes-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	_ = os.Chmod(tmpName, 0600)
+	if err := os.Rename(tmpName, t.statePath); err != nil {
+		_ = os.Remove(tmpName)
+	}
 }
 
 func (t *DarwinTunDevice) cleanupStaleStateLocked() {
