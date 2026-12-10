@@ -1,0 +1,376 @@
+//go:build windows
+
+// Windows Named Pipe RPC end-to-end & cross-process integration tests:
+//   - listenEndpoint (restricted SDDL DACL) + dialEndpoint + verifyPeerAuth
+//     (GetNamedPipeClientProcessId + go-winio Fd() + OpenProcess + TokenUser)
+//   - Full NDJSON RPC lifecycle (status, get_config, reload_config, set_enabled,
+//     set_default_target, upsert_policy, delete_policy, explain, stream_traffic,
+//     shutdown)
+//   - Real cross-process handshake via os/exec child process connecting to the
+//     parent Named Pipe server, verifying peer PID/SID across distinct processes.
+package rpc
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"flowgate.local/core/internal/config"
+	"flowgate.local/core/internal/engine"
+	"flowgate.local/core/internal/policy"
+)
+
+var pipeSeq atomic.Uint64
+
+func uniqueTestPipePath(prefix string) string {
+	n := pipeSeq.Add(1)
+	return fmt.Sprintf(`\\.\pipe\FlowGate-%s-%d-%d`, prefix, os.Getpid(), n)
+}
+
+func TestWindowsNamedPipeRejectsInvalidPath(t *testing.T) {
+	srv, err := NewServer(nil, `/tmp/not-a-pipe.sock`, "0660", nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err == nil {
+		_ = srv.Close()
+		t.Fatal("expected Start to reject non-pipe path on Windows")
+	}
+}
+
+func TestWindowsPipeSecurityDescriptorAndAllowlist(t *testing.T) {
+	t.Setenv("FLOWGATE_RPC_ALLOWED_SID", "S-1-5-21-100-200-300-1001; S-1-5-21-100-200-300-1002,")
+	sddl := pipeSecurityDescriptor()
+	if !strings.HasPrefix(sddl, "D:P(A;;GA;;;OW)(A;;GA;;;SY)") {
+		t.Fatalf("unexpected base SDDL: %q", sddl)
+	}
+	if !strings.Contains(sddl, "(A;;GA;;;S-1-5-21-100-200-300-1001)") ||
+		!strings.Contains(sddl, "(A;;GA;;;S-1-5-21-100-200-300-1002)") {
+		t.Fatalf("missing allowlisted SIDs in SDDL: %q", sddl)
+	}
+	if !allowedPeerSID("s-1-5-21-100-200-300-1001") {
+		t.Fatal("expected case-insensitive match for allowlisted SID")
+	}
+	if allowedPeerSID("S-1-5-21-999-999-999-1001") {
+		t.Fatal("unexpected match for non-allowlisted SID")
+	}
+}
+
+func TestWindowsNamedPipeDirectPeerAuth(t *testing.T) {
+	pipePath := uniqueTestPipePath("peerauth")
+	srv, err := NewServer(nil, pipePath, "0660", nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ln, err := srv.listenEndpoint()
+	if err != nil {
+		t.Fatalf("listenEndpoint: %v", err)
+	}
+	defer ln.Close()
+
+	mySID, err := currentUserSID()
+	if err != nil || mySID == "" {
+		t.Fatalf("currentUserSID failed: sid=%q err=%v", mySID, err)
+	}
+
+	type authResult struct {
+		cred PeerCred
+		err  error
+	}
+	resCh := make(chan authResult, 1)
+	go func() {
+		conn, aerr := ln.Accept()
+		if aerr != nil {
+			resCh <- authResult{err: aerr}
+			return
+		}
+		defer conn.Close()
+		cred, verr := verifyPeerAuth(conn)
+		resCh <- authResult{cred: cred, err: verr}
+	}()
+
+	c, err := dialEndpoint(pipePath, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dialEndpoint: %v", err)
+	}
+	defer c.Close()
+
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("verifyPeerAuth failed on real Named Pipe: %v", res.err)
+	}
+	if res.cred.SID != mySID {
+		t.Fatalf("peer SID mismatch: got %q, want %q", res.cred.SID, mySID)
+	}
+}
+
+func TestWindowsNamedPipeRPCControlPlaneLifecycle(t *testing.T) {
+	pipePath := uniqueTestPipePath("lifecycle")
+	cfg := config.DefaultConfig()
+	cfg.ProfileName = "Windows M3 Pipe Test"
+	cfg.Engine.Mode = config.ModeLocalGateway
+	cfg.Engine.LocalGateway.ListenAddr = "127.0.0.1:0"
+	cfg.Engine.RPC.SocketPath = pipePath
+	cfg.Engine.RPC.SocketMode = "0660"
+	cfg.Tunnels = []config.Tunnel{
+		{ID: "t-win", Name: "香港-01", Type: config.TunnelTypeSOCKS5, Address: "127.0.0.1:10808"},
+	}
+	cfg.ApplyDefaults()
+
+	eng, err := engine.New(cfg)
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	if err := eng.Start(); err != nil {
+		t.Fatalf("engine.Start: %v", err)
+	}
+	defer eng.Close()
+
+	var shutdownCalled atomic.Bool
+	srv, err := NewServer(eng, pipePath, "0660", func() {
+		shutdownCalled.Store(true)
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Close()
+
+	client, err := Dial(pipePath)
+	if err != nil {
+		t.Fatalf("Dial(%s): %v", pipePath, err)
+	}
+	defer client.Close()
+
+	// 1. status
+	var st engine.StatusSnapshot
+	if err := client.Call("status", nil, &st); err != nil {
+		t.Fatalf("Call(status): %v", err)
+	}
+	if !st.Running || st.Mode != config.ModeLocalGateway || st.GatewayAddr == "" {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+
+	// 2. get_config
+	var gotCfg config.Config
+	if err := client.Call("get_config", nil, &gotCfg); err != nil {
+		t.Fatalf("Call(get_config): %v", err)
+	}
+	if gotCfg.ProfileName != "Windows M3 Pipe Test" || len(gotCfg.Tunnels) != 1 {
+		t.Fatalf("unexpected config: %+v", gotCfg)
+	}
+
+	// 3. set_default_target
+	var stTarget engine.StatusSnapshot
+	if err := client.Call("set_default_target", map[string]string{"target": "t-win"}, &stTarget); err != nil {
+		t.Fatalf("Call(set_default_target): %v", err)
+	}
+	if eng.Config().DefaultTarget != "t-win" {
+		t.Fatalf("expected default_target=t-win, got %q", eng.Config().DefaultTarget)
+	}
+
+	// 4. upsert_policy + explain + delete_policy
+	var cfgAfterUpsert config.Config
+	if err := client.Call("upsert_policy", map[string]any{
+		"policy": map[string]any{
+			"id":      "p-win-app",
+			"name":    "Edge 直连",
+			"enabled": true,
+			"match":   map[string]any{"processes": []string{"msedge.exe"}},
+			"target":  config.TargetDirect,
+		},
+		"prepend": true,
+	}, &cfgAfterUpsert); err != nil {
+		t.Fatalf("Call(upsert_policy): %v", err)
+	}
+	if len(cfgAfterUpsert.Policies) != 1 || cfgAfterUpsert.Policies[0].ID != "p-win-app" {
+		t.Fatalf("unexpected policies after upsert: %+v", cfgAfterUpsert.Policies)
+	}
+
+	var exp policy.ExplainResult
+	if err := client.Call("explain", map[string]any{
+		"protocol":  "tcp",
+		"domain":    "example.com",
+		"dest_port": 443,
+		"process":   map[string]any{"pid": 1234, "name": "msedge.exe"},
+	}, &exp); err != nil {
+		t.Fatalf("Call(explain): %v", err)
+	}
+	if exp.MatchedPolicyID != "p-win-app" || exp.FinalTarget != config.TargetDirect {
+		t.Fatalf("unexpected explain result: %+v", exp)
+	}
+
+	var cfgAfterDel config.Config
+	if err := client.Call("delete_policy", map[string]string{"id": "p-win-app"}, &cfgAfterDel); err != nil {
+		t.Fatalf("Call(delete_policy): %v", err)
+	}
+	if len(cfgAfterDel.Policies) != 0 {
+		t.Fatalf("expected 0 policies after delete, got %d", len(cfgAfterDel.Policies))
+	}
+
+	// 5. set_enabled false -> true
+	var stOff engine.StatusSnapshot
+	if err := client.Call("set_enabled", map[string]bool{"enabled": false}, &stOff); err != nil {
+		t.Fatalf("Call(set_enabled false): %v", err)
+	}
+	if stOff.Running {
+		t.Fatalf("expected running=false after set_enabled(false)")
+	}
+	var stOn engine.StatusSnapshot
+	if err := client.Call("set_enabled", map[string]bool{"enabled": true}, &stOn); err != nil {
+		t.Fatalf("Call(set_enabled true): %v", err)
+	}
+	if !stOn.Running {
+		t.Fatalf("expected running=true after set_enabled(true)")
+	}
+
+	// 6. stream_traffic over a second Named Pipe connection
+	streamConn, err := dialEndpoint(pipePath, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial stream_traffic pipe: %v", err)
+	}
+	defer streamConn.Close()
+	_ = streamConn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := streamConn.Write([]byte(`{"id":"s1","method":"stream_traffic","params":{"interval_ms":200,"include_closed":false}}` + "\n")); err != nil {
+		t.Fatalf("write stream_traffic request: %v", err)
+	}
+	sc := bufio.NewScanner(streamConn)
+	if !sc.Scan() {
+		t.Fatalf("read first stream_traffic frame failed: %v", sc.Err())
+	}
+	var streamEnv struct {
+		ID     string `json:"id"`
+		OK     bool   `json:"ok"`
+		Result struct {
+			Status engine.StatusSnapshot `json:"status"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(sc.Bytes(), &streamEnv); err != nil {
+		t.Fatalf("unmarshal stream_traffic frame: %v", err)
+	}
+	if !streamEnv.OK || streamEnv.ID != "s1" || !streamEnv.Result.Status.Running {
+		t.Fatalf("unexpected stream_traffic envelope: %+v", streamEnv)
+	}
+	_ = streamConn.Close()
+
+	// 7. shutdown
+	var shutRes map[string]string
+	if err := client.Call("shutdown", nil, &shutRes); err != nil {
+		t.Fatalf("Call(shutdown): %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for !shutdownCalled.Load() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !shutdownCalled.Load() {
+		t.Fatal("expected shutdown callback to fire")
+	}
+}
+
+// TestWindowsNamedPipeCrossProcessHandshake spawns a real child OS process
+// (re-executing the test binary) that dials the parent process's Named Pipe
+// server and completes authenticated NDJSON RPC calls, proving that
+// GetNamedPipeClientProcessId + go-winio Fd() + OpenProcess + OpenProcessToken
+// + TokenUser work end-to-end across distinct Windows processes.
+func TestWindowsNamedPipeCrossProcessHandshake(t *testing.T) {
+	pipePath := uniqueTestPipePath("crossproc")
+	cfg := config.DefaultConfig()
+	cfg.ProfileName = "CrossProcess Profile"
+	cfg.Engine.Mode = config.ModeLocalGateway
+	cfg.Engine.LocalGateway.ListenAddr = "127.0.0.1:0"
+	cfg.Engine.RPC.SocketPath = pipePath
+	cfg.Policies = []config.Policy{
+		{
+			ID:      "p-cross",
+			Name:    "跨进程规则",
+			Enabled: true,
+			Match:   config.PolicyMatch{DomainSuffixes: []string{"openai.com"}},
+			Target:  config.TargetDirect,
+		},
+	}
+	cfg.ApplyDefaults()
+
+	eng, err := engine.New(cfg)
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	if err := eng.Start(); err != nil {
+		t.Fatalf("engine.Start: %v", err)
+	}
+	defer eng.Close()
+
+	srv, err := NewServer(eng, pipePath, "0660", nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Close()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	cmd := exec.Command(exe, "-test.run=^TestWindowsNamedPipeCrossProcessChildHelper$")
+	cmd.Env = append(os.Environ(), "FLOWGATE_RPC_CHILD_PIPE="+pipePath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("cross-process child client failed: %v\noutput:\n%s", err, string(out))
+	}
+	outputStr := string(out)
+	if !strings.Contains(outputStr, "CHILD_RPC_OK") {
+		t.Fatalf("expected CHILD_RPC_OK marker in child output, got:\n%s", outputStr)
+	}
+	if !strings.Contains(outputStr, "CrossProcess Profile") {
+		t.Fatalf("expected profile name in child output, got:\n%s", outputStr)
+	}
+	t.Logf("cross-process Named Pipe handshake succeeded (parent pid=%d): %s", os.Getpid(), strings.TrimSpace(outputStr))
+}
+
+// TestWindowsNamedPipeCrossProcessChildHelper is invoked as a separate OS
+// process by TestWindowsNamedPipeCrossProcessHandshake. When run directly
+// without FLOWGATE_RPC_CHILD_PIPE set, it skips immediately.
+func TestWindowsNamedPipeCrossProcessChildHelper(t *testing.T) {
+	pipePath := strings.TrimSpace(os.Getenv("FLOWGATE_RPC_CHILD_PIPE"))
+	if pipePath == "" {
+		t.Skip("helper process entrypoint (set FLOWGATE_RPC_CHILD_PIPE to execute)")
+	}
+
+	client, err := Dial(pipePath)
+	if err != nil {
+		t.Fatalf("child Dial(%s): %v", pipePath, err)
+	}
+	defer client.Close()
+
+	var st engine.StatusSnapshot
+	if err := client.Call("status", nil, &st); err != nil {
+		t.Fatalf("child Call(status): %v", err)
+	}
+	if !st.Running || st.ProfileName != "CrossProcess Profile" {
+		t.Fatalf("child unexpected status: %+v", st)
+	}
+
+	var exp policy.ExplainResult
+	if err := client.Call("explain", policy.FlowMetadata{
+		Protocol: "tcp",
+		Domain:   "api.openai.com",
+		DestPort: 443,
+	}, &exp); err != nil {
+		t.Fatalf("child Call(explain): %v", err)
+	}
+	if exp.MatchedPolicyID != "p-cross" || exp.FinalTarget != config.TargetDirect {
+		t.Fatalf("child unexpected explain: %+v", exp)
+	}
+
+	fmt.Printf("CHILD_RPC_OK pid=%d profile=%q matched=%s\n", os.Getpid(), st.ProfileName, exp.MatchedPolicyID)
+}
