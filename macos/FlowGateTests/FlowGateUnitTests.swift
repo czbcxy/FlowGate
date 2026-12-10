@@ -468,6 +468,98 @@ final class FlowGateUnitTests: XCTestCase {
         let reachable = await missing.isReachable()
         XCTAssertFalse(reachable)
     }
+
+    // MARK: - Simplified Subscription Page Helpers
+
+    func testSubscriptionLinkDetectorAcceptsPastedLinksAndConfigs() {
+        // Node share links (single and multi-line).
+        XCTAssertTrue(SubscriptionLinkDetector.isLikelyImportable(
+            "ss://YWVzLTI1Ni1nY206cGFzc0AxLjIuMy40OjgzODg=#hk-01"
+        ))
+        XCTAssertTrue(SubscriptionLinkDetector.isLikelyImportable(
+            "trojan://pwd@hk.example.com:443?sni=a.com#hk-03"
+        ))
+        XCTAssertTrue(SubscriptionLinkDetector.isLikelyImportable(
+            """
+            ss://YWVzLTI1Ni1nY206cGFzc0AxLjIuMy40OjgzODg=#a
+            vless://9e7f3b2c-1111-2222-3333-444455556666@h.example.com:443#b
+            """
+        ))
+        // Fetchable subscription URL.
+        XCTAssertTrue(SubscriptionLinkDetector.isLikelyImportable(
+            "https://provider.example.com/api/v1/sub?token=abc123"
+        ))
+        // HTTP proxy node link with credentials.
+        XCTAssertTrue(SubscriptionLinkDetector.isLikelyImportable(
+            "http://user:pass@10.0.0.8:7890"
+        ))
+        // YAML config body pasted wholesale.
+        XCTAssertTrue(SubscriptionLinkDetector.isLikelyImportable(
+            """
+            proxies:
+              - name: hk-01
+                type: ss
+                server: 1.2.3.4
+            """
+        ))
+    }
+
+    func testSubscriptionLinkDetectorRejectsPartialTypingAndGarbage() {
+        XCTAssertFalse(SubscriptionLinkDetector.isLikelyImportable(""))
+        XCTAssertFalse(SubscriptionLinkDetector.isLikelyImportable("   "))
+        XCTAssertFalse(SubscriptionLinkDetector.isLikelyImportable("ss://"))
+        XCTAssertFalse(SubscriptionLinkDetector.isLikelyImportable("ss:/"))
+        XCTAssertFalse(SubscriptionLinkDetector.isLikelyImportable("hello world this is not a link"))
+        XCTAssertFalse(SubscriptionLinkDetector.isLikelyImportable("https://"))
+        XCTAssertFalse(SubscriptionLinkDetector.isLikelyImportable("http://   "))
+        // Multi-line text without any complete node link.
+        XCTAssertFalse(SubscriptionLinkDetector.isLikelyImportable("note to self\nbuy milk\n"))
+    }
+
+    func testSubscriptionRefreshDueHonoursProviderAndFallbackIntervals() {
+        let now = Date()
+        let iso = { (d: Date) -> String in
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime]
+            return f.string(from: d)
+        }
+
+        // Never refreshed -> always due.
+        var sub = SubscriptionConfig(id: "s1", name: "A", url: "https://x")
+        XCTAssertTrue(sub.isRefreshDue(now: now, fallbackIntervalHours: 6))
+
+        // Fresh update within fallback interval -> not due.
+        sub.updatedAt = iso(now.addingTimeInterval(-3600))
+        XCTAssertFalse(sub.isRefreshDue(now: now, fallbackIntervalHours: 6))
+
+        // Stale update past fallback interval -> due.
+        sub.updatedAt = iso(now.addingTimeInterval(-7 * 3600))
+        XCTAssertTrue(sub.isRefreshDue(now: now, fallbackIntervalHours: 6))
+
+        // Provider Profile-Update-Interval overrides the fallback.
+        sub.updateIntervalHrs = 24
+        XCTAssertFalse(sub.isRefreshDue(now: now, fallbackIntervalHours: 6))
+        sub.updatedAt = iso(now.addingTimeInterval(-25 * 3600))
+        XCTAssertTrue(sub.isRefreshDue(now: now, fallbackIntervalHours: 6))
+    }
+
+    func testSubscriptionRemainingTrafficAndExpiryHelpers() {
+        var sub = SubscriptionConfig(id: "s1", name: "A")
+        XCTAssertNil(sub.remainingTrafficPercent)
+        XCTAssertNil(sub.daysUntilExpiry())
+
+        sub.totalBytes = 100
+        sub.usedBytes = 22
+        XCTAssertEqual(sub.remainingTrafficPercent, 78)
+        sub.usedBytes = 95
+        XCTAssertEqual(sub.remainingTrafficPercent, 5)
+
+        let soon = Date().addingTimeInterval(3 * 86400).timeIntervalSince1970
+        sub.expireUnix = Int64(soon)
+        XCTAssertEqual(sub.daysUntilExpiry(), 3)
+        sub.expireUnix = Int64(Date().addingTimeInterval(-86400).timeIntervalSince1970)
+        XCTAssertEqual(sub.daysUntilExpiry(), -1)
+    }
 }
 
 // MARK: - Mock Shell Runner for SystemProxyManager
