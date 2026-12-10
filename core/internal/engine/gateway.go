@@ -25,30 +25,64 @@ import (
 	"flowgate.local/core/internal/policy"
 )
 
+const (
+	gatewayHeaderReadTimeout = 15 * time.Second
+)
+
 // LocalGateway implements Gear 1 (local_gateway): mixed HTTP/HTTPS + SOCKS5 listener.
 type LocalGateway struct {
-	engine *Engine
-	ln     net.Listener
-	addr   string
+	engine   *Engine
+	ln       net.Listener
+	addr     string
+	allowLAN bool
+
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	mu     sync.Mutex
 	closed bool
+	conns  map[net.Conn]struct{}
 	wg     sync.WaitGroup
 }
 
-// StartLocalGateway binds listenAddr and starts serving HTTP + SOCKS5 mixed traffic.
+// StartLocalGateway binds listenAddr (loopback-only by default) and starts serving mixed traffic.
 func StartLocalGateway(eng *Engine, listenAddr string) (*LocalGateway, error) {
+	return StartLocalGatewayWithOptions(eng, listenAddr, false)
+}
+
+// StartLocalGatewayWithOptions binds listenAddr with explicit allowLAN enforcement.
+func StartLocalGatewayWithOptions(eng *Engine, listenAddr string, allowLAN bool) (*LocalGateway, error) {
 	if listenAddr == "" {
 		listenAddr = "127.0.0.1:7890"
+	}
+	if !allowLAN {
+		host, _, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+		if err != nil {
+			return nil, fmt.Errorf("local_gateway invalid listen_addr %q: %w", listenAddr, err)
+		}
+		if host == "" {
+			return nil, fmt.Errorf("local_gateway refuses wildcard bind %q when allow_lan is false", listenAddr)
+		}
+		if !strings.EqualFold(host, "localhost") {
+			ip, perr := netip.ParseAddr(host)
+			if perr != nil || !ip.Unmap().IsLoopback() {
+				return nil, fmt.Errorf("local_gateway refuses non-loopback bind %q when allow_lan is false", listenAddr)
+			}
+		}
 	}
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return nil, fmt.Errorf("local_gateway listen %s: %w", listenAddr, err)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	gw := &LocalGateway{
-		engine: eng,
-		ln:     ln,
-		addr:   ln.Addr().String(),
+		engine:   eng,
+		ln:       ln,
+		addr:     ln.Addr().String(),
+		allowLAN: allowLAN,
+		ctx:      ctx,
+		cancel:   cancel,
+		conns:    make(map[net.Conn]struct{}, 32),
 	}
 	gw.wg.Add(1)
 	go gw.acceptLoop()
@@ -58,7 +92,8 @@ func StartLocalGateway(eng *Engine, listenAddr string) (*LocalGateway, error) {
 // Addr returns the bound listener address (e.g. "127.0.0.1:7890").
 func (g *LocalGateway) Addr() string { return g.addr }
 
-// Close stops accepting new connections and waits for active handler goroutines to exit.
+// Close stops accepting new connections, closes active inbound sockets, cancels dials,
+// and waits for active handler goroutines to exit cleanly.
 func (g *LocalGateway) Close() error {
 	g.mu.Lock()
 	if g.closed {
@@ -66,9 +101,17 @@ func (g *LocalGateway) Close() error {
 		return nil
 	}
 	g.closed = true
+	active := make([]net.Conn, 0, len(g.conns))
+	for c := range g.conns {
+		active = append(active, c)
+	}
 	g.mu.Unlock()
 
+	g.cancel()
 	err := g.ln.Close()
+	for _, c := range active {
+		_ = c.Close()
+	}
 	g.wg.Wait()
 	return err
 }
@@ -86,12 +129,42 @@ func (g *LocalGateway) acceptLoop() {
 			}
 			continue
 		}
+		// Defense-in-depth (P1-3): enforce loopback-only peers when allow_lan is false.
+		if !g.isPeerAllowed(conn.RemoteAddr()) {
+			_ = conn.Close()
+			continue
+		}
+		g.mu.Lock()
+		if g.closed {
+			g.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		g.conns[conn] = struct{}{}
+		g.mu.Unlock()
+
 		g.wg.Add(1)
 		go func(c net.Conn) {
-			defer g.wg.Done()
+			defer func() {
+				g.mu.Lock()
+				delete(g.conns, c)
+				g.mu.Unlock()
+				g.wg.Done()
+			}()
 			g.handleConn(c)
 		}(conn)
 	}
+}
+
+func (g *LocalGateway) isPeerAllowed(remote net.Addr) bool {
+	if g.allowLAN {
+		return true
+	}
+	ap, err := parseNetAddrPort(remote)
+	if err != nil {
+		return false
+	}
+	return ap.Addr().Unmap().IsLoopback()
 }
 
 func (g *LocalGateway) handleConn(conn net.Conn) {
@@ -108,7 +181,7 @@ func (g *LocalGateway) handleConn(conn net.Conn) {
 	}
 
 	br := bufio.NewReaderSize(conn, 4096)
-	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(gatewayHeaderReadTimeout))
 	first, err := br.Peek(1)
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
@@ -163,7 +236,7 @@ func (g *LocalGateway) handleSOCKS5(conn net.Conn, br *bufio.Reader, proc *platf
 		exp := g.engine.Explain(flow)
 		tc := g.engine.Tracker().Register(config.ModeLocalGateway, "tcp", conn.RemoteAddr().String(), domainOrHost(domain, target), addrIPString(target), target.Port, proc, exp)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(g.ctx, 10*time.Second)
 		upstream, derr := g.engine.DialTCP(ctx, exp.FinalTarget, target)
 		cancel()
 		if derr != nil {
@@ -261,7 +334,7 @@ func (g *LocalGateway) handleSOCKS5UDPAssociate(ctrlConn net.Conn, proc *platfor
 		exp := g.engine.Explain(flow)
 		tc := g.engine.Tracker().Register(config.ModeLocalGateway, "udp", clientAddr.String(), domainOrHost(domain, target), addrIPString(target), target.Port, proc, exp)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(g.ctx, 5*time.Second)
 		uconn, uerr := g.engine.DialUDP(ctx, exp.FinalTarget, target)
 		cancel()
 		if uerr != nil {
@@ -293,7 +366,10 @@ func (g *LocalGateway) handleSOCKS5UDPAssociate(ctrlConn net.Conn, proc *platfor
 
 // handleHTTP implements RFC 9110 HTTP CONNECT tunneling and plain HTTP request forwarding.
 func (g *LocalGateway) handleHTTP(conn net.Conn, br *bufio.Reader, proc *platform.ProcessInfo) {
+	// P2-7: bound HTTP request header read to prevent slow-loris / stalled client goroutine leaks.
+	_ = conn.SetReadDeadline(time.Now().Add(gatewayHeaderReadTimeout))
 	req, err := http.ReadRequest(br)
+	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		return
 	}
@@ -320,7 +396,7 @@ func (g *LocalGateway) handleHTTP(conn net.Conn, br *bufio.Reader, proc *platfor
 		exp := g.engine.Explain(flow)
 		tc := g.engine.Tracker().Register(config.ModeLocalGateway, "tcp", conn.RemoteAddr().String(), domainOrHost(domain, target), addrIPString(target), target.Port, proc, exp)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(g.ctx, 10*time.Second)
 		upstream, derr := g.engine.DialTCP(ctx, exp.FinalTarget, target)
 		cancel()
 		if derr != nil {
@@ -385,6 +461,10 @@ func (g *LocalGateway) handleHTTP(conn net.Conn, br *bufio.Reader, proc *platfor
 		return
 	}
 	defer upstream.Close()
+	tc.SetCancel(func() {
+		_ = conn.Close()
+		_ = upstream.Close()
+	})
 
 	req.Header.Del("Proxy-Connection")
 	req.Header.Del("Proxy-Authorization")

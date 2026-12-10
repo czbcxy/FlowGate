@@ -138,7 +138,10 @@ final class FlowGateUnitTests: XCTestCase {
         let restoreCalls = mock.recordedCalls
         XCTAssertTrue(restoreCalls.contains(["-setwebproxy", "Wi-Fi", "10.0.0.2", "8080"]))
         XCTAssertTrue(restoreCalls.contains(["-setwebproxystate", "Wi-Fi", "on"]))
+        // P2-8: previously disabled proxies must clear host/port before turning off.
+        XCTAssertTrue(restoreCalls.contains(["-setsecurewebproxy", "Wi-Fi", "", "0"]))
         XCTAssertTrue(restoreCalls.contains(["-setsecurewebproxystate", "Wi-Fi", "off"]))
+        XCTAssertTrue(restoreCalls.contains(["-setsocksfirewallproxy", "Wi-Fi", "", "0"]))
         XCTAssertTrue(restoreCalls.contains(["-setsocksfirewallproxystate", "Wi-Fi", "off"]))
     }
 
@@ -195,6 +198,95 @@ final class FlowGateUnitTests: XCTestCase {
         )
         let status = await mgr.checkStatus()
         XCTAssertEqual(status, .notInstalled)
+    }
+
+    // P1-2 regression test: PrivilegedHelperManager must reject tampered hashes,
+    // unsigned binaries, out-of-bundle binaries, and symlink escapes.
+    func testPrivilegedHelperIntegrityRejectsTamperedAndOutOfBundleBinaries() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("fg-integrity-\(UUID().uuidString)")
+        let bundleRoot = root.appendingPathComponent("FlowGate.app", isDirectory: true)
+        let macOSDir = bundleRoot.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // Copy /usr/bin/true as a small real Mach-O binary so codesign can operate cleanly.
+        let inBundleBin = macOSDir.appendingPathComponent("flowgated")
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: inBundleBin)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: inBundleBin.path)
+
+        let signRes = try ProcessShellRunner().run(
+            executable: "/usr/bin/codesign",
+            arguments: ["--force", "--sign", "-", inBundleBin.path]
+        )
+        XCTAssertEqual(signRes.exitCode, 0, "ad-hoc codesign failed: \(signRes.stderr)")
+
+        let validHash = try PrivilegedHelperManager.sha256Hex(of: inBundleBin)
+        let mgr = PrivilegedHelperManager()
+
+        // 1. Valid signed in-bundle binary with matching SHA-256 passes.
+        XCTAssertNoThrow(
+            try mgr.verifyDaemonBinaryIntegrity(
+                at: inBundleBin,
+                expectedSHA256: validHash,
+                requireValidCodeSignature: true,
+                allowedBundleRoot: bundleRoot
+            )
+        )
+
+        // 2. Tampered SHA-256 must fail with integrityCheckFailed.
+        let wrongHash = String(repeating: "0", count: 64)
+        XCTAssertThrowsError(
+            try mgr.verifyDaemonBinaryIntegrity(
+                at: inBundleBin,
+                expectedSHA256: wrongHash,
+                requireValidCodeSignature: true,
+                allowedBundleRoot: bundleRoot
+            )
+        ) { err in
+            guard case PrivilegedHelperError.integrityCheckFailed = err else {
+                XCTFail("Expected integrityCheckFailed, got \(err)")
+                return
+            }
+        }
+
+        // 3. Binary outside allowedBundleRoot must be rejected.
+        let outsideBin = root.appendingPathComponent("evil-flowgated")
+        try fm.copyItem(at: inBundleBin, to: outsideBin)
+        XCTAssertThrowsError(
+            try mgr.verifyDaemonBinaryIntegrity(
+                at: outsideBin,
+                expectedSHA256: validHash,
+                requireValidCodeSignature: false,
+                allowedBundleRoot: bundleRoot
+            )
+        )
+
+        // 4. Symlink inside bundle pointing outside bundle must be rejected.
+        let symlinkEscape = macOSDir.appendingPathComponent("symlink-flowgated")
+        try fm.createSymbolicLink(at: symlinkEscape, withDestinationURL: outsideBin)
+        XCTAssertThrowsError(
+            try mgr.verifyDaemonBinaryIntegrity(
+                at: symlinkEscape,
+                expectedSHA256: validHash,
+                requireValidCodeSignature: false,
+                allowedBundleRoot: bundleRoot
+            )
+        )
+
+        // 5. Unsigned script file must fail when requireValidCodeSignature is true.
+        let unsignedBin = macOSDir.appendingPathComponent("unsigned-bin")
+        try Data("#!/bin/sh\necho hi\n".utf8).write(to: unsignedBin)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: unsignedBin.path)
+        let unsignedHash = try PrivilegedHelperManager.sha256Hex(of: unsignedBin)
+        XCTAssertThrowsError(
+            try mgr.verifyDaemonBinaryIntegrity(
+                at: unsignedBin,
+                expectedSHA256: unsignedHash,
+                requireValidCodeSignature: true,
+                allowedBundleRoot: bundleRoot
+            )
+        )
     }
 
     // MARK: - InstalledAppScanner & RPC Security Boundaries

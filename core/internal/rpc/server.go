@@ -35,23 +35,27 @@ type Response struct {
 	Error  string `json:"error,omitempty"`
 }
 
+const defaultRPCWriteTimeout = 5 * time.Second
+
 // Server serves NDJSON RPC commands over a Unix Domain Socket.
 type Server struct {
-	engine     *engine.Engine
-	socketPath string
-	socketMode os.FileMode
-	onShutdown func()
+	engine       *engine.Engine
+	socketPath   string
+	socketMode   os.FileMode
+	onShutdown   func()
+	writeTimeout time.Duration
 
 	mu     sync.Mutex
 	ln     net.Listener
 	closed bool
+	conns  map[net.Conn]struct{}
 	wg     sync.WaitGroup
 }
 
 // NewServer prepares an RPC Server bound to socketPath with permissions modeStr (default "0660").
 func NewServer(eng *engine.Engine, socketPath, modeStr string, onShutdown func()) (*Server, error) {
 	if socketPath == "" {
-		socketPath = "/tmp/flowgate-flowgated.sock"
+		socketPath = config.DefaultUserSocketPath()
 	}
 	mode := os.FileMode(0660)
 	if modeStr != "" {
@@ -62,11 +66,32 @@ func NewServer(eng *engine.Engine, socketPath, modeStr string, onShutdown func()
 		mode = os.FileMode(parsed)
 	}
 	return &Server{
-		engine:     eng,
-		socketPath: socketPath,
-		socketMode: mode,
-		onShutdown: onShutdown,
+		engine:       eng,
+		socketPath:   socketPath,
+		socketMode:   mode,
+		onShutdown:   onShutdown,
+		writeTimeout: defaultRPCWriteTimeout,
+		conns:        make(map[net.Conn]struct{}, 16),
 	}, nil
+}
+
+// SetWriteTimeout overrides the per-write deadline used to reclaim stalled RPC clients.
+func (s *Server) SetWriteTimeout(d time.Duration) {
+	s.mu.Lock()
+	if d > 0 {
+		s.writeTimeout = d
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) getWriteTimeout() time.Duration {
+	s.mu.Lock()
+	d := s.writeTimeout
+	s.mu.Unlock()
+	if d <= 0 {
+		return defaultRPCWriteTimeout
+	}
+	return d
 }
 
 // Start creates the Unix socket with 0660 permissions and begins accepting authenticated peers.
@@ -106,7 +131,7 @@ func (s *Server) Start() error {
 // SocketPath returns the active Unix domain socket path.
 func (s *Server) SocketPath() string { return s.socketPath }
 
-// Close shuts down the listener, waits for active RPC handlers, and removes the socket file.
+// Close shuts down the listener, closes active client sockets, waits for active RPC handlers, and removes the socket file.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -115,11 +140,18 @@ func (s *Server) Close() error {
 	}
 	s.closed = true
 	ln := s.ln
+	active := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		active = append(active, c)
+	}
 	s.mu.Unlock()
 
 	var err error
 	if ln != nil {
 		err = ln.Close()
+	}
+	for _, c := range active {
+		_ = c.Close()
 	}
 	s.wg.Wait()
 	_ = os.Remove(s.socketPath)
@@ -139,9 +171,23 @@ func (s *Server) acceptLoop(ln net.Listener) {
 			}
 			continue
 		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		s.conns[conn] = struct{}{}
+		s.mu.Unlock()
+
 		s.wg.Add(1)
 		go func(c net.Conn) {
-			defer s.wg.Done()
+			defer func() {
+				s.mu.Lock()
+				delete(s.conns, c)
+				s.mu.Unlock()
+				s.wg.Done()
+			}()
 			s.handleConn(c)
 		}(conn)
 	}
@@ -151,7 +197,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	defer conn.Close()
 
 	if _, err := verifyPeerAuth(conn); err != nil {
-		_ = writeNDJSON(conn, Response{OK: false, Error: err.Error()})
+		_ = writeNDJSONWithTimeout(conn, Response{OK: false, Error: err.Error()}, s.getWriteTimeout())
 		return
 	}
 
@@ -164,7 +210,9 @@ func (s *Server) handleConn(conn net.Conn) {
 		}
 		var req Request
 		if err := json.Unmarshal(line, &req); err != nil {
-			_ = writeNDJSON(conn, Response{OK: false, Error: fmt.Sprintf("invalid JSON request: %v", err)})
+			if werr := writeNDJSONWithTimeout(conn, Response{OK: false, Error: fmt.Sprintf("invalid JSON request: %v", err)}, s.getWriteTimeout()); werr != nil {
+				return
+			}
 			continue
 		}
 
@@ -174,7 +222,7 @@ func (s *Server) handleConn(conn net.Conn) {
 		}
 
 		resp := s.dispatch(req)
-		if err := writeNDJSON(conn, resp); err != nil {
+		if err := writeNDJSONWithTimeout(conn, resp, s.getWriteTimeout()); err != nil {
 			return
 		}
 		if req.Method == "shutdown" && resp.OK {
@@ -205,7 +253,7 @@ func (s *Server) handleStreamTraffic(conn net.Conn, req Request) {
 			"status":      s.engine.Status(),
 			"connections": s.engine.Tracker().ListConnections(params.IncludeClosed),
 		}
-		return writeNDJSON(conn, Response{ID: req.ID, OK: true, Result: payload})
+		return writeNDJSONWithTimeout(conn, Response{ID: req.ID, OK: true, Result: payload}, s.getWriteTimeout())
 	}
 	if err := sendFrame(); err != nil {
 		return
@@ -325,11 +373,19 @@ func (s *Server) dispatch(req Request) Response {
 }
 
 func writeNDJSON(conn net.Conn, v any) error {
+	return writeNDJSONWithTimeout(conn, v, defaultRPCWriteTimeout)
+}
+
+func writeNDJSONWithTimeout(conn net.Conn, v any, timeout time.Duration) error {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
+	if timeout > 0 {
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+		defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
+	}
 	_, err = conn.Write(raw)
 	return err
 }

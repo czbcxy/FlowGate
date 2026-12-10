@@ -294,6 +294,8 @@ public final class SystemProxyManager: @unchecked Sendable {
             _ = try runNetworkSetup([setCmd, service, setting.server, String(setting.port)])
             _ = try runNetworkSetup([stateCmd, service, "on"])
         } else {
+            // P2-8: Clear FlowGate's host/port cleanly before disabling so no stale proxy address remains.
+            _ = try runNetworkSetup([setCmd, service, "", "0"])
             _ = try runNetworkSetup([stateCmd, service, "off"])
         }
     }

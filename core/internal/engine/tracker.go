@@ -19,6 +19,7 @@ import (
 const (
 	ringSampleCapacity = 60
 	recentClosedLimit  = 256
+	defaultMaxProcs    = 512
 )
 
 // ConnectionSnapshot is a JSON-serializable view of a live or recently closed connection.
@@ -85,6 +86,7 @@ type processCounter struct {
 	rxBytes     atomic.Uint64
 	totalConns  atomic.Uint64
 	activeConns atomic.Int64
+	lastSeenNS  atomic.Int64
 
 	prevTx uint64
 	prevRx uint64
@@ -203,10 +205,11 @@ type TrafficTracker struct {
 	totalTx atomic.Uint64
 	totalRx atomic.Uint64
 
-	mu     sync.RWMutex
-	active map[string]*TrackedConn
-	recent []ConnectionSnapshot
-	procs  map[string]*processCounter
+	mu       sync.RWMutex
+	active   map[string]*TrackedConn
+	recent   []ConnectionSnapshot
+	procs    map[string]*processCounter
+	maxProcs int
 
 	sampleMu   sync.RWMutex
 	ring       [ringSampleCapacity]RateSample
@@ -223,11 +226,20 @@ type TrafficTracker struct {
 
 // NewTrafficTracker initializes the tracker and starts its 1Hz rate sampling goroutine.
 func NewTrafficTracker() *TrafficTracker {
+	return NewTrafficTrackerWithCap(defaultMaxProcs)
+}
+
+// NewTrafficTrackerWithCap initializes a TrafficTracker with a bounded process stats LRU capacity.
+func NewTrafficTrackerWithCap(maxProcs int) *TrafficTracker {
+	if maxProcs <= 0 {
+		maxProcs = defaultMaxProcs
+	}
 	t := &TrafficTracker{
-		active: make(map[string]*TrackedConn, 64),
-		recent: make([]ConnectionSnapshot, 0, recentClosedLimit),
-		procs:  make(map[string]*processCounter, 32),
-		stopCh: make(chan struct{}),
+		active:   make(map[string]*TrackedConn, 64),
+		recent:   make([]ConnectionSnapshot, 0, recentClosedLimit),
+		procs:    make(map[string]*processCounter, 32),
+		maxProcs: maxProcs,
+		stopCh:   make(chan struct{}),
 	}
 	t.wg.Add(1)
 	go t.sampleLoop()
@@ -295,6 +307,7 @@ func (t *TrafficTracker) Finish(tc *TrackedConn, status string, err error) {
 
 	if tc.procCtr != nil {
 		tc.procCtr.activeConns.Add(-1)
+		tc.procCtr.lastSeenNS.Store(now.UnixNano())
 	}
 
 	snap := tc.Snapshot()
@@ -409,10 +422,15 @@ func (t *TrafficTracker) getOrCreateProcCounter(proc *platform.ProcessInfo) *pro
 	if key == "" {
 		key = fmt.Sprintf("%s:%d", proc.Name, proc.PID)
 	}
+	nowNS := time.Now().UnixNano()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if pc, ok := t.procs[key]; ok {
+		pc.lastSeenNS.Store(nowNS)
 		return pc
+	}
+	if t.maxProcs > 0 && len(t.procs) >= t.maxProcs {
+		t.evictIdleProcLocked()
 	}
 	pc := &processCounter{
 		pid:    proc.PID,
@@ -420,8 +438,31 @@ func (t *TrafficTracker) getOrCreateProcCounter(proc *platform.ProcessInfo) *pro
 		bundle: proc.BundleName,
 		path:   proc.Path,
 	}
+	pc.lastSeenNS.Store(nowNS)
 	t.procs[key] = pc
 	return pc
+}
+
+// evictIdleProcLocked evicts the least-recently-used process entry with zero active connections
+// so long-running daemons cannot accumulate unbounded process telemetry entries.
+func (t *TrafficTracker) evictIdleProcLocked() {
+	var oldestKey string
+	var oldestTS int64
+	found := false
+	for k, pc := range t.procs {
+		if pc.activeConns.Load() > 0 {
+			continue
+		}
+		ts := pc.lastSeenNS.Load()
+		if !found || ts < oldestTS {
+			oldestKey = k
+			oldestTS = ts
+			found = true
+		}
+	}
+	if found {
+		delete(t.procs, oldestKey)
+	}
 }
 
 func (t *TrafficTracker) sampleLoop() {

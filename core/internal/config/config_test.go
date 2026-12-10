@@ -52,6 +52,31 @@ func TestConfigValidationErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("allow_lan false rejects non-loopback listen addresses", func(t *testing.T) {
+		for _, badAddr := range []string{"0.0.0.0:7890", ":7890", "192.168.1.10:7890", "[::]:7890"} {
+			cfg := DefaultConfig()
+			cfg.Engine.LocalGateway.AllowLAN = false
+			cfg.Engine.LocalGateway.ListenAddr = badAddr
+			if err := cfg.Validate(); err == nil {
+				t.Errorf("expected Validate() to reject %q when allow_lan=false", badAddr)
+			}
+		}
+		for _, okAddr := range []string{"127.0.0.1:7890", "[::1]:7890", "localhost:7890"} {
+			cfg := DefaultConfig()
+			cfg.Engine.LocalGateway.AllowLAN = false
+			cfg.Engine.LocalGateway.ListenAddr = okAddr
+			if err := cfg.Validate(); err != nil {
+				t.Errorf("expected Validate() to accept loopback %q when allow_lan=false, got: %v", okAddr, err)
+			}
+		}
+		cfgLAN := DefaultConfig()
+		cfgLAN.Engine.LocalGateway.AllowLAN = true
+		cfgLAN.Engine.LocalGateway.ListenAddr = "0.0.0.0:7890"
+		if err := cfgLAN.Validate(); err != nil {
+			t.Errorf("expected Validate() to accept 0.0.0.0:7890 when allow_lan=true, got: %v", err)
+		}
+	})
+
 	t.Run("valid 2-hop chain and tunnel group", func(t *testing.T) {
 		cfg := DefaultConfig()
 		cfg.Tunnels = []Tunnel{

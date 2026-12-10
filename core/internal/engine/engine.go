@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"sync"
@@ -17,18 +18,20 @@ import (
 
 // StatusSnapshot describes the live operational state of FlowGate's dual-gear engine.
 type StatusSnapshot struct {
-	Running         bool           `json:"running"`
-	Mode            string         `json:"mode"`
-	ProfileName     string         `json:"profile_name"`
-	GatewayAddr     string         `json:"gateway_addr,omitempty"`
-	UtunInterface   string         `json:"utun_interface,omitempty"`
-	PrimaryUplink   string         `json:"primary_uplink,omitempty"`
-	TunnelCount     int            `json:"tunnel_count"`
-	GroupCount      int            `json:"tunnel_group_count"`
-	PolicyCount     int            `json:"policy_count"`
-	FakeIPActive    int            `json:"fake_ip_active"`
-	Traffic         TrafficSummary `json:"traffic"`
-	StartedAt       time.Time      `json:"started_at"`
+	Running              bool           `json:"running"`
+	Mode                 string         `json:"mode"`
+	ProfileName          string         `json:"profile_name"`
+	GatewayAddr          string         `json:"gateway_addr,omitempty"`
+	UtunInterface        string         `json:"utun_interface,omitempty"`
+	PrimaryUplink        string         `json:"primary_uplink,omitempty"`
+	TunnelCount          int            `json:"tunnel_count"`
+	GroupCount           int            `json:"tunnel_group_count"`
+	PolicyCount          int            `json:"policy_count"`
+	FakeIPActive         int            `json:"fake_ip_active"`
+	ProcessLookupHealthy bool           `json:"process_lookup_healthy"`
+	ProcessLookupWarning string         `json:"process_lookup_warning,omitempty"`
+	Traffic              TrafficSummary `json:"traffic"`
+	StartedAt            time.Time      `json:"started_at"`
 }
 
 // Option customizes Engine dependency injection (used primarily in unit/integration tests).
@@ -51,20 +54,24 @@ func WithTunDevice(dev platform.TunDevice) Option {
 
 // Engine is FlowGate's unified Dual-Gear routing core.
 type Engine struct {
-	mu          sync.RWMutex
-	cfg         *config.Config
-	binder      platform.SocketBinder
-	ownsBinder  bool
-	procLookup  platform.ProcessLookup
-	dnsRouter   *dns.Router
-	registry    *dialer.Registry
-	policyEng   *policy.Engine
-	tracker     *TrafficTracker
-	gateway     *LocalGateway
-	tunStack    *TunStack
-	injectedTun platform.TunDevice
-	running     bool
-	startedAt   time.Time
+	gearMu sync.Mutex // serializes Start / SwitchMode / ReloadConfig / Close without blocking request readers
+
+	mu                sync.RWMutex
+	cfg               *config.Config
+	binder            platform.SocketBinder
+	ownsBinder        bool
+	procLookup        platform.ProcessLookup
+	procLookupHealthy bool
+	procLookupWarning string
+	dnsRouter         *dns.Router
+	registry          *dialer.Registry
+	policyEng         *policy.Engine
+	tracker           *TrafficTracker
+	gateway           *LocalGateway
+	tunStack          *TunStack
+	injectedTun       platform.TunDevice
+	running           bool
+	startedAt         time.Time
 }
 
 // New compiles and initializes an Engine from cfg without starting listeners yet.
@@ -89,8 +96,14 @@ func New(cfg *config.Config, opts ...Option) (*Engine, error) {
 		opt(e)
 	}
 
+	e.procLookupHealthy = true
 	if e.procLookup == nil {
 		e.procLookup = platform.NewProcessLookup()
+		if err := platform.VerifyProcessLookupABI(e.procLookup); err != nil {
+			e.procLookupHealthy = false
+			e.procLookupWarning = err.Error()
+			log.Printf("flowgate: WARNING process lookup ABI self-check failed: %v", err)
+		}
 	}
 	if e.binder == nil {
 		b, err := platform.NewSocketBinder(cloned.Engine.Utun.BindInterface)
@@ -155,50 +168,73 @@ func (e *Engine) compileComponentsLocked(cfg *config.Config) error {
 
 // Start activates the configured gear (local_gateway or utun_tun).
 func (e *Engine) Start() error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.gearMu.Lock()
+	defer e.gearMu.Unlock()
+
+	e.mu.RLock()
 	if e.running {
+		e.mu.RUnlock()
 		return nil
 	}
-	if err := e.startGearLocked(e.cfg); err != nil {
+	cfg := e.cfg
+	e.mu.RUnlock()
+
+	gw, ts, err := e.startGear(cfg)
+	if err != nil {
 		return err
 	}
+
+	e.mu.Lock()
+	e.gateway = gw
+	e.tunStack = ts
 	e.running = true
 	e.startedAt = time.Now()
+	e.mu.Unlock()
 	return nil
 }
 
-func (e *Engine) startGearLocked(cfg *config.Config) error {
+func (e *Engine) startGear(cfg *config.Config) (*LocalGateway, *TunStack, error) {
 	switch cfg.Engine.Mode {
 	case config.ModeLocalGateway:
-		gw, err := StartLocalGateway(e, cfg.Engine.LocalGateway.ListenAddr)
+		gw, err := StartLocalGatewayWithOptions(e, cfg.Engine.LocalGateway.ListenAddr, cfg.Engine.LocalGateway.AllowLAN)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		e.gateway = gw
-		return nil
+		return gw, nil, nil
 
 	case config.ModeUtunTun:
-		ts, err := StartTunStack(e, cfg.Engine.Utun, e.injectedTun)
+		utunCfg := cfg.Engine.Utun
+		utunCfg.BypassCIDRs = MergeBypassCIDRs(utunCfg.BypassCIDRs, CollectTunnelServerBypassCIDRs(cfg))
+		ts, err := StartTunStack(e, utunCfg, e.injectedTun)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		e.tunStack = ts
-		return nil
+		return nil, ts, nil
 
 	default:
-		return fmt.Errorf("unsupported engine mode %q", cfg.Engine.Mode)
+		return nil, nil, fmt.Errorf("unsupported engine mode %q", cfg.Engine.Mode)
 	}
 }
 
-func (e *Engine) stopGearLocked() {
-	if e.gateway != nil {
-		_ = e.gateway.Close()
-		e.gateway = nil
+// stopActiveGear detaches the running gear, disconnects all active flows FIRST so
+// relay goroutines unblock immediately, and then closes the gear cleanly without holding e.mu.
+func (e *Engine) stopActiveGear() {
+	e.mu.Lock()
+	gw := e.gateway
+	ts := e.tunStack
+	e.gateway = nil
+	e.tunStack = nil
+	e.mu.Unlock()
+
+	// CRITICAL (P0-1): Disconnect all tracked active connections BEFORE waiting on
+	// gateway/tunStack WaitGroups to prevent shutdown/mode-switch deadlocks.
+	e.tracker.DisconnectAll()
+
+	if gw != nil {
+		_ = gw.Close()
 	}
-	if e.tunStack != nil {
-		_ = e.tunStack.Close()
-		e.tunStack = nil
+	if ts != nil {
+		_ = ts.Close()
 	}
 }
 
@@ -207,24 +243,48 @@ func (e *Engine) SwitchMode(mode string) error {
 	if mode != config.ModeLocalGateway && mode != config.ModeUtunTun {
 		return fmt.Errorf("invalid engine mode %q", mode)
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.gearMu.Lock()
+	defer e.gearMu.Unlock()
 
-	if e.cfg.Engine.Mode == mode && e.running {
+	e.mu.RLock()
+	curMode := e.cfg.Engine.Mode
+	running := e.running
+	prevCfg, _ := e.cfg.Clone()
+	e.mu.RUnlock()
+
+	if curMode == mode && running {
 		return nil
 	}
 
-	prevMode := e.cfg.Engine.Mode
-	e.stopGearLocked()
-	e.cfg.Engine.Mode = mode
-	if e.running {
-		if err := e.startGearLocked(e.cfg); err != nil {
-			// Roll back to previous gear so the user is never left without connectivity.
-			e.cfg.Engine.Mode = prevMode
-			_ = e.startGearLocked(e.cfg)
-			return err
-		}
+	e.stopActiveGear()
+
+	nextCfg, _ := prevCfg.Clone()
+	nextCfg.Engine.Mode = mode
+
+	if !running {
+		e.mu.Lock()
+		e.cfg.Engine.Mode = mode
+		e.mu.Unlock()
+		return nil
 	}
+
+	gw, ts, err := e.startGear(nextCfg)
+	if err != nil {
+		// Roll back to previous gear so the user is never left without connectivity.
+		rgw, rts, _ := e.startGear(prevCfg)
+		e.mu.Lock()
+		e.cfg.Engine.Mode = prevCfg.Engine.Mode
+		e.gateway = rgw
+		e.tunStack = rts
+		e.mu.Unlock()
+		return err
+	}
+
+	e.mu.Lock()
+	e.cfg.Engine.Mode = mode
+	e.gateway = gw
+	e.tunStack = ts
+	e.mu.Unlock()
 	return nil
 }
 
@@ -242,26 +302,41 @@ func (e *Engine) ReloadConfig(newCfg *config.Config) error {
 		return err
 	}
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.gearMu.Lock()
+	defer e.gearMu.Unlock()
 
+	e.mu.Lock()
 	needRestartGear := e.running && (cloned.Engine.Mode != e.cfg.Engine.Mode ||
-		cloned.Engine.LocalGateway.ListenAddr != e.cfg.Engine.LocalGateway.ListenAddr)
+		cloned.Engine.LocalGateway.ListenAddr != e.cfg.Engine.LocalGateway.ListenAddr ||
+		cloned.Engine.LocalGateway.AllowLAN != e.cfg.Engine.LocalGateway.AllowLAN)
 
 	if err := e.compileComponentsLocked(cloned); err != nil {
+		e.mu.Unlock()
 		return err
 	}
 	prevCfg := e.cfg
 	e.cfg = cloned
+	e.mu.Unlock()
 
 	if needRestartGear {
-		e.stopGearLocked()
-		if err := e.startGearLocked(cloned); err != nil {
+		e.stopActiveGear()
+		gw, ts, err := e.startGear(cloned)
+		if err != nil {
+			e.mu.Lock()
 			_ = e.compileComponentsLocked(prevCfg)
 			e.cfg = prevCfg
-			_ = e.startGearLocked(prevCfg)
+			e.mu.Unlock()
+			rgw, rts, _ := e.startGear(prevCfg)
+			e.mu.Lock()
+			e.gateway = rgw
+			e.tunStack = rts
+			e.mu.Unlock()
 			return err
 		}
+		e.mu.Lock()
+		e.gateway = gw
+		e.tunStack = ts
+		e.mu.Unlock()
 	}
 	return nil
 }
@@ -293,17 +368,35 @@ func (e *Engine) ApplyTemplate(templateID string, opts config.TemplateOptions) (
 }
 
 // Close gracefully stops the active gear, cleans up utun routes, closes dialer probes,
-// shuts down the traffic tracker, and releases the socket binder.
+// shuts down the traffic tracker, and releases the socket binder without deadlocking.
 func (e *Engine) Close() error {
+	e.gearMu.Lock()
+	defer e.gearMu.Unlock()
+
 	e.mu.Lock()
 	e.running = false
-	e.stopGearLocked()
+	gw := e.gateway
+	ts := e.tunStack
+	e.gateway = nil
+	e.tunStack = nil
 	reg := e.registry
 	e.registry = nil
 	binder := e.binder
 	ownsBinder := e.ownsBinder
 	e.mu.Unlock()
 
+	// Step 1: Disconnect all active flows FIRST so relayBidirectional / copyCounting unblock.
+	e.tracker.DisconnectAll()
+
+	// Step 2: Stop active gear (accept loop + wg.Wait) while e.mu is NOT held.
+	if gw != nil {
+		_ = gw.Close()
+	}
+	if ts != nil {
+		_ = ts.Close()
+	}
+
+	// Step 3: Close tracker sampler, dialer probes, and socket binder.
 	e.tracker.Close()
 	if reg != nil {
 		reg.Close()
@@ -312,6 +405,59 @@ func (e *Engine) Close() error {
 		return binder.Close()
 	}
 	return nil
+}
+
+// CollectTunnelServerBypassCIDRs extracts host /32 (IPv4) and /128 (IPv6) bypass CIDRs
+// for all configured upstream tunnel server IPs so utun routing never loops tunnel traffic.
+func CollectTunnelServerBypassCIDRs(cfg *config.Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, t := range cfg.Tunnels {
+		if t.Address == "" {
+			continue
+		}
+		host, _, err := net.SplitHostPort(t.Address)
+		if err != nil {
+			continue
+		}
+		ip, err := netip.ParseAddr(host)
+		if err != nil {
+			continue
+		}
+		ip = ip.Unmap()
+		if ip.IsLoopback() || ip.IsUnspecified() {
+			continue
+		}
+		bits := 32
+		if ip.Is6() {
+			bits = 128
+		}
+		cidr := netip.PrefixFrom(ip, bits).String()
+		if !seen[cidr] {
+			seen[cidr] = true
+			out = append(out, cidr)
+		}
+	}
+	return out
+}
+
+// MergeBypassCIDRs combines and deduplicates two CIDR slices while preserving order.
+func MergeBypassCIDRs(base, extra []string) []string {
+	seen := make(map[string]bool, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, list := range [][]string{base, extra} {
+		for _, item := range list {
+			if item == "" || seen[item] {
+				continue
+			}
+			seen[item] = true
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 // Explain evaluates flow against the active Policy Engine and returns the step-by-step trace.
@@ -453,20 +599,24 @@ func (e *Engine) Status() StatusSnapshot {
 	if e.binder != nil {
 		uplink, _ = e.binder.PrimaryInterface()
 	}
+	procHealthy := e.procLookupHealthy
+	procWarning := e.procLookupWarning
 	e.mu.RUnlock()
 
 	return StatusSnapshot{
-		Running:       running,
-		Mode:          cfg.Engine.Mode,
-		ProfileName:   cfg.ProfileName,
-		GatewayAddr:   gwAddr,
-		UtunInterface: utunIf,
-		PrimaryUplink: uplink,
-		TunnelCount:   len(cfg.Tunnels),
-		GroupCount:    len(cfg.TunnelGroups),
-		PolicyCount:   len(cfg.Policies),
-		FakeIPActive:  fakeActive,
-		Traffic:       e.tracker.Summary(),
-		StartedAt:     startedAt,
+		Running:              running,
+		Mode:                 cfg.Engine.Mode,
+		ProfileName:          cfg.ProfileName,
+		GatewayAddr:          gwAddr,
+		UtunInterface:        utunIf,
+		PrimaryUplink:        uplink,
+		TunnelCount:          len(cfg.Tunnels),
+		GroupCount:           len(cfg.TunnelGroups),
+		PolicyCount:          len(cfg.Policies),
+		FakeIPActive:         fakeActive,
+		ProcessLookupHealthy: procHealthy,
+		ProcessLookupWarning: procWarning,
+		Traffic:              e.tracker.Summary(),
+		StartedAt:            startedAt,
 	}
 }

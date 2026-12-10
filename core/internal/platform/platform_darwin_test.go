@@ -3,10 +3,13 @@
 package platform
 
 import (
+	"encoding/json"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -142,5 +145,154 @@ func TestExtractAppBundleName(t *testing.T) {
 	}
 	if got := ExtractAppBundleName("/usr/bin/git"); got != "" {
 		t.Fatalf("expected empty bundle name for /usr/bin/git, got %q", got)
+	}
+}
+
+type wrongPIDLookupStub struct{}
+
+func (wrongPIDLookupStub) LookupByEndpoint(proto string, localAddr, remoteAddr netip.AddrPort) (*ProcessInfo, error) {
+	return &ProcessInfo{PID: int32(os.Getpid()) + 99999, Name: "wrong"}, nil
+}
+func (wrongPIDLookupStub) LookupByPID(pid int32) (*ProcessInfo, error) {
+	return &ProcessInfo{PID: pid, Name: "wrong"}, nil
+}
+
+// P1-4 regression test: VerifyProcessLookupABI succeeds against real loopback socket
+// and rejects mismatched PIDs.
+func TestVerifyProcessLookupABI(t *testing.T) {
+	lookup := NewDarwinProcessLookup(64)
+	if err := VerifyProcessLookupABI(lookup); err != nil {
+		t.Fatalf("VerifyProcessLookupABI failed on real macOS loopback socket: %v", err)
+	}
+	if err := VerifyProcessLookupABI(wrongPIDLookupStub{}); err == nil {
+		t.Fatal("expected VerifyProcessLookupABI to fail on mismatched PID")
+	}
+}
+
+// P1-5 & P1-6 regression test: complete bypass CIDR set, masked prefixes,
+// IPv6 rollback consistency, and crash-recovery dirty route state cleanup.
+func TestDarwinTunBypassCIDRsStateRecoveryAndIPv6Rollback(t *testing.T) {
+	// 1. Verify full bypass CIDR set + masked prefix normalization.
+	pfxs := BuildBypassPrefixes(TunConfig{
+		BypassRFC1918: true,
+		BypassCIDRs:   []string{"192.168.1.55/24", "203.0.113.10/32", "2001:db8::42/128"},
+	})
+	gotSet := make(map[string]bool, len(pfxs))
+	for _, p := range pfxs {
+		gotSet[p.String()] = true
+	}
+	for _, required := range []string{
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"169.254.0.0/16",
+		"100.64.0.0/10",
+		"224.0.0.0/4",
+		"fe80::/10",
+		"fc00::/7",
+		"ff00::/8",
+		"192.168.1.0/24",
+		"203.0.113.10/32",
+		"2001:db8::42/128",
+	} {
+		if !gotSet[required] {
+			t.Errorf("expected bypass prefix %q in BuildBypassPrefixes, got %v", required, gotSet)
+		}
+	}
+
+	// 2. Dirty state file cleanup before ConfigureRoutes, persistence, and removal on CleanupRoutes.
+	statePath := filepath.Join(t.TempDir(), "routes-state.json")
+	stale := routeStateFile{
+		Interface: "utun7",
+		Routes: []installedRoute{
+			{Family: "-inet", CIDR: "0.0.0.0/1"},
+			{Family: "-inet", CIDR: "128.0.0.0/1"},
+		},
+	}
+	staleBytes, _ := json.Marshal(stale)
+	if err := os.WriteFile(statePath, staleBytes, 0600); err != nil {
+		t.Fatalf("write stale state: %v", err)
+	}
+
+	var cmds []string
+	dev := &DarwinTunDevice{
+		fd:        -1,
+		name:      "utun7",
+		mtu:       1500,
+		statePath: statePath,
+		cmdRunner: func(name string, args ...string) error {
+			cmds = append(cmds, name+" "+strings.Join(args, " "))
+			return nil
+		},
+	}
+
+	cfg := TunConfig{
+		InterfaceName: "utun7",
+		MTU:           1500,
+		IPv4CIDR:      "198.18.0.1/15",
+		IPv6CIDR:      "fd00:198:18::1/64",
+		AutoRoute:     true,
+		BypassRFC1918: true,
+		BypassCIDRs:   []string{"203.0.113.10/32"},
+		PhysicalGW4:   "192.168.1.1",
+		PhysicalGW6:   "fe80::1%en0",
+		StatePath:     statePath,
+	}
+	if err := dev.ConfigureRoutes(cfg); err != nil {
+		t.Fatalf("ConfigureRoutes failed: %v", err)
+	}
+
+	// First two commands must be cleanup of the stale routes from crash state file!
+	if len(cmds) < 2 || !strings.Contains(cmds[0], "route -n delete -net 128.0.0.0/1") || !strings.Contains(cmds[1], "route -n delete -net 0.0.0.0/1") {
+		t.Fatalf("expected stale crash routes to be deleted first, got cmds[:4]=%v", cmds[:min(4, len(cmds))])
+	}
+	// Verify masked IPv4CIDR (198.18.0.0/15, NOT 198.18.0.1/15) was passed to route add.
+	joined := strings.Join(cmds, "\n")
+	if !strings.Contains(joined, "route -n add -net 198.18.0.0/15 -interface utun7") {
+		t.Errorf("expected masked utun CIDR 198.18.0.0/15 in commands:\n%s", joined)
+	}
+	if !strings.Contains(joined, "route -n add -net 100.64.0.0/10 192.168.1.1") {
+		t.Errorf("expected CGNAT bypass 100.64.0.0/10 in commands")
+	}
+	if !strings.Contains(joined, "route -n add -inet6 -net fe80::/10 fe80::1%en0") {
+		t.Errorf("expected IPv6 link-local bypass fe80::/10 in commands")
+	}
+	if !strings.Contains(joined, "route -n add -net 203.0.113.10/32 192.168.1.1") {
+		t.Errorf("expected upstream tunnel server bypass 203.0.113.10/32 in commands")
+	}
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("expected state file %s to be persisted after ConfigureRoutes: %v", statePath, err)
+	}
+
+	// CleanupRoutes must remove routes and delete state file.
+	if err := dev.CleanupRoutes(); err != nil {
+		t.Fatalf("CleanupRoutes failed: %v", err)
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("expected state file to be removed on CleanupRoutes, stat err=%v", err)
+	}
+
+	// 3. IPv6 split route failure must trigger full rollback and return error.
+	var rbCmds []string
+	devFailV6 := &DarwinTunDevice{
+		fd:        -1,
+		name:      "utun8",
+		mtu:       1500,
+		statePath: statePath,
+		cmdRunner: func(name string, args ...string) error {
+			line := name + " " + strings.Join(args, " ")
+			rbCmds = append(rbCmds, line)
+			if strings.Contains(line, "8000::/1") && strings.Contains(line, "add") {
+				return errors.New("simulated ipv6 route failure")
+			}
+			return nil
+		},
+	}
+	if err := devFailV6.ConfigureRoutes(cfg); err == nil {
+		t.Fatal("expected ConfigureRoutes to fail when IPv6 split route add fails")
+	}
+	rbJoined := strings.Join(rbCmds, "\n")
+	if !strings.Contains(rbJoined, "route -n delete -net 0.0.0.0/1") || !strings.Contains(rbJoined, "route -n delete -inet6 -net ::/1") {
+		t.Fatalf("expected IPv6 failure to roll back previously installed routes, got:\n%s", rbJoined)
 	}
 }

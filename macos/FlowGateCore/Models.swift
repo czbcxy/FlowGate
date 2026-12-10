@@ -1122,6 +1122,8 @@ public struct StatusSnapshot: Codable, Equatable, Sendable {
     public var tunnelGroupCount: Int
     public var policyCount: Int
     public var fakeIPActive: Int
+    public var processLookupHealthy: Bool?
+    public var processLookupWarning: String?
     public var traffic: TrafficSummary
     public var startedAt: Date?
 
@@ -1136,6 +1138,8 @@ public struct StatusSnapshot: Codable, Equatable, Sendable {
         case tunnelGroupCount = "tunnel_group_count"
         case policyCount = "policy_count"
         case fakeIPActive = "fake_ip_active"
+        case processLookupHealthy = "process_lookup_healthy"
+        case processLookupWarning = "process_lookup_warning"
         case traffic
         case startedAt = "started_at"
     }
@@ -1151,6 +1155,8 @@ public struct StatusSnapshot: Codable, Equatable, Sendable {
         tunnelGroupCount: 0,
         policyCount: 0,
         fakeIPActive: 0,
+        processLookupHealthy: nil,
+        processLookupWarning: nil,
         traffic: TrafficSummary(),
         startedAt: nil
     )
@@ -1331,6 +1337,13 @@ public final class FlowGateConfigStore: Sendable {
 
     public static var defaultUserSocketPath: String {
         let uid = getuid()
+        let userTmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flowgate-\(uid).sock")
+            .standardizedFileURL.path
+        // AF_UNIX sun_path on macOS is limited to 104 bytes including NUL terminator.
+        if userTmp.utf8.count < 100 {
+            return userTmp
+        }
         return "/tmp/flowgate-\(uid).sock"
     }
 }

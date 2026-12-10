@@ -31,6 +31,7 @@ type TunConfig struct {
 	PhysicalIf    string
 	PhysicalGW4   string
 	PhysicalGW6   string
+	StatePath     string
 }
 
 // TunDevice abstracts a layer-3 virtual network interface (macOS utun, Windows Wintun).

@@ -18,7 +18,9 @@ import (
 	"container/list"
 	"encoding/binary"
 	"fmt"
+	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -90,6 +92,64 @@ type DarwinProcessLookup struct {
 // NewProcessLookup returns the macOS native ProcessLookup implementation.
 func NewProcessLookup() ProcessLookup {
 	return NewDarwinProcessLookup(defaultProcLRUCap)
+}
+
+// VerifyProcessLookupABI opens a temporary loopback TCP socket owned by the current process
+// and verifies that lookup resolves its local source port back to os.Getpid().
+// This guards against silent XNU pcblist_n struct offset drift across macOS upgrades.
+func VerifyProcessLookupABI(lookup ProcessLookup) error {
+	if lookup == nil {
+		return fmt.Errorf("platform: nil ProcessLookup")
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("platform: ABI self-check listen: %w", err)
+	}
+	defer ln.Close()
+
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		c, aerr := ln.Accept()
+		if aerr == nil {
+			defer c.Close()
+			_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			var b [1]byte
+			_, _ = c.Read(b[:])
+		}
+	}()
+
+	conn, err := net.DialTimeout("tcp4", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		return fmt.Errorf("platform: ABI self-check dial: %w", err)
+	}
+	defer func() {
+		_ = conn.Close()
+		<-acceptDone
+	}()
+
+	localAP, err := netip.ParseAddrPort(conn.LocalAddr().String())
+	if err != nil {
+		return fmt.Errorf("platform: ABI self-check parse local addr: %w", err)
+	}
+	remoteAP, err := netip.ParseAddrPort(conn.RemoteAddr().String())
+	if err != nil {
+		return fmt.Errorf("platform: ABI self-check parse remote addr: %w", err)
+	}
+
+	info, err := lookup.LookupByEndpoint("tcp", localAP, remoteAP)
+	if err != nil {
+		return fmt.Errorf("platform: pcblist_n ABI self-check failed for %s -> %s: %w", localAP, remoteAP, err)
+	}
+	wantPID := int32(os.Getpid())
+	if info == nil || info.PID != wantPID {
+		gotPID := int32(-1)
+		if info != nil {
+			gotPID = info.PID
+		}
+		return fmt.Errorf("platform: pcblist_n ABI mismatch: expected PID %d, got PID %d", wantPID, gotPID)
+	}
+	return nil
 }
 
 // NewDarwinProcessLookup constructs a DarwinProcessLookup with a custom LRU capacity.

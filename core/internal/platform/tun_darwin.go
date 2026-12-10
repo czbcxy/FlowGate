@@ -5,15 +5,18 @@
 //   - <net/if_utun.h> (UTUN_CONTROL_NAME, UTUN_OPT_IFNAME)
 //   - <sys/kern_control.h> (CTLIOCGINFO, struct ctl_info, struct sockaddr_ctl)
 //   - <sys/sys_domain.h> (PF_SYSTEM, SYSPROTO_CONTROL, AF_SYS_CONTROL)
-//   - RFC 1918 private network bypass routing
+//   - RFC 1918 / RFC 6598 / link-local / multicast bypass routing + crash-safe route state cleanup
 package platform
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,8 +33,63 @@ const (
 )
 
 type installedRoute struct {
-	family string // "-inet" or "-inet6"
-	cidr   string
+	Family string `json:"family"` // "-inet" or "-inet6"
+	CIDR   string `json:"cidr"`
+}
+
+type routeStateFile struct {
+	Interface string           `json:"interface"`
+	Routes    []installedRoute `json:"routes"`
+}
+
+// DefaultTunBypassCIDRs returns the complete RFC 1918, CGNAT (RFC 6598), link-local,
+// ULA, and IPv4/IPv6 multicast ranges that must bypass utun over the physical interface.
+func DefaultTunBypassCIDRs() []string {
+	return []string{
+		"10.0.0.0/8",
+		"172.16.0.0/12",
+		"192.168.0.0/16",
+		"169.254.0.0/16",
+		"100.64.0.0/10",
+		"224.0.0.0/4",
+		"fe80::/10",
+		"fc00::/7",
+		"ff00::/8",
+	}
+}
+
+// BuildBypassPrefixes constructs the deduplicated, masked list of bypass prefixes for cfg.
+func BuildBypassPrefixes(cfg TunConfig) []netip.Prefix {
+	var raw []string
+	if cfg.BypassRFC1918 {
+		raw = append(raw, DefaultTunBypassCIDRs()...)
+	}
+	raw = append(raw, cfg.BypassCIDRs...)
+
+	seen := make(map[string]bool, len(raw))
+	out := make([]netip.Prefix, 0, len(raw))
+	for _, item := range raw {
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(item))
+		if err != nil {
+			continue
+		}
+		masked := pfx.Masked()
+		key := masked.String()
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, masked)
+	}
+	return out
+}
+
+// DefaultRouteStatePath returns the crash-recovery route persistence path.
+func DefaultRouteStatePath() string {
+	if os.Geteuid() == 0 {
+		return "/var/run/flowgate-routes.json"
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("flowgate-routes-%d.json", os.Geteuid()))
 }
 
 // DarwinTunDevice wraps a macOS kernel utun control socket and its managed routes.
@@ -41,8 +99,10 @@ type DarwinTunDevice struct {
 	mtu    int
 	closed atomic.Bool
 
-	routeMu sync.Mutex
-	routes  []installedRoute
+	routeMu   sync.Mutex
+	routes    []installedRoute
+	statePath string
+	cmdRunner func(name string, args ...string) error
 }
 
 // OpenTun opens a macOS utun interface via PF_SYSTEM + SYSPROTO_CONTROL + com.apple.net.utun_control.
@@ -95,15 +155,29 @@ func OpenTun(cfg TunConfig) (TunDevice, error) {
 	}
 	ifName = strings.TrimRight(ifName, "\x00")
 
+	statePath := cfg.StatePath
+	if statePath == "" {
+		statePath = DefaultRouteStatePath()
+	}
+
 	return &DarwinTunDevice{
-		fd:   fd,
-		name: ifName,
-		mtu:  cfg.MTU,
+		fd:        fd,
+		name:      ifName,
+		mtu:       cfg.MTU,
+		statePath: statePath,
+		cmdRunner: runCmd,
 	}, nil
 }
 
 func (t *DarwinTunDevice) Name() string { return t.name }
 func (t *DarwinTunDevice) MTU() int     { return t.mtu }
+
+func (t *DarwinTunDevice) execCmd(name string, args ...string) error {
+	if t.cmdRunner != nil {
+		return t.cmdRunner(name, args...)
+	}
+	return runCmd(name, args...)
+}
 
 // ReadPacket reads a single L3 IP packet from utun, stripping the 4-byte BSD AF header.
 func (t *DarwinTunDevice) ReadPacket(buf []byte) (int, error) {
@@ -153,12 +227,21 @@ func (t *DarwinTunDevice) WritePacket(pkt []byte) (int, error) {
 	return n - utunHeaderLen, nil
 }
 
-// ConfigureRoutes brings the utun interface up, installs split-mask default routes
-// (0.0.0.0/1 + 128.0.0.0/1) through utun, and pins RFC 1918 + custom bypass CIDRs
-// to the physical gateway so LAN traffic never enters the TUN loop.
+// ConfigureRoutes cleans up any stale routes persisted from a prior abnormal exit,
+// brings the utun interface up, installs normalized bypass routes, and installs split-mask
+// IPv4/IPv6 default routes with full rollback on error.
 func (t *DarwinTunDevice) ConfigureRoutes(cfg TunConfig) error {
 	t.routeMu.Lock()
 	defer t.routeMu.Unlock()
+
+	if cfg.StatePath != "" {
+		t.statePath = cfg.StatePath
+	} else if t.statePath == "" {
+		t.statePath = DefaultRouteStatePath()
+	}
+
+	// P1-6: Recover and clean any dirty routes left behind by an abnormal crash/SIGKILL.
+	t.cleanupStaleStateLocked()
 
 	if cfg.IPv4CIDR != "" {
 		pfx, err := netip.ParsePrefix(cfg.IPv4CIDR)
@@ -166,53 +249,55 @@ func (t *DarwinTunDevice) ConfigureRoutes(cfg TunConfig) error {
 			return fmt.Errorf("platform: invalid utun IPv4 CIDR %q", cfg.IPv4CIDR)
 		}
 		ip := pfx.Addr().String()
+		maskedCIDR := pfx.Masked().String()
 		mtuStr := strconv.Itoa(t.mtu)
-		if err := runCmd("ifconfig", t.name, "inet", ip, ip, "mtu", mtuStr, "up"); err != nil {
+		if err := t.execCmd("ifconfig", t.name, "inet", ip, ip, "mtu", mtuStr, "up"); err != nil {
 			return fmt.Errorf("platform: ifconfig %s inet %s: %w", t.name, ip, err)
 		}
-		if err := runCmd("route", "-n", "add", "-net", cfg.IPv4CIDR, "-interface", t.name); err == nil {
-			t.routes = append(t.routes, installedRoute{family: "-inet", cidr: cfg.IPv4CIDR})
+		if err := t.execCmd("route", "-n", "add", "-net", maskedCIDR, "-interface", t.name); err == nil {
+			t.routes = append(t.routes, installedRoute{Family: "-inet", CIDR: maskedCIDR})
 		}
 	}
 
 	if cfg.IPv6CIDR != "" {
 		pfx, err := netip.ParsePrefix(cfg.IPv6CIDR)
 		if err != nil || !pfx.Addr().Is6() {
+			_ = t.cleanupRoutesLocked()
 			return fmt.Errorf("platform: invalid utun IPv6 CIDR %q", cfg.IPv6CIDR)
 		}
-		if err := runCmd("ifconfig", t.name, "inet6", pfx.String(), "up"); err != nil {
+		if err := t.execCmd("ifconfig", t.name, "inet6", pfx.String(), "up"); err != nil {
+			_ = t.cleanupRoutesLocked()
 			return fmt.Errorf("platform: ifconfig %s inet6 %s: %w", t.name, pfx.String(), err)
 		}
 	}
 
 	if !cfg.AutoRoute {
+		t.persistStateLocked()
 		return nil
 	}
 
-	// Install RFC 1918 and custom bypass routes over the physical gateway BEFORE
-	// taking over default split-mask routes so local LAN sessions stay uninterrupted.
-	var bypass []string
-	if cfg.BypassRFC1918 {
-		bypass = append(bypass, "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16")
-	}
-	bypass = append(bypass, cfg.BypassCIDRs...)
+	// P1-5: Install complete normalized bypass prefixes (RFC 1918 + CGNAT 100.64/10 + link-local
+	// + multicast + configured upstream tunnel server IPs) BEFORE split-mask hijacking.
+	bypassPrefixes := BuildBypassPrefixes(cfg)
 
 	gw4 := cfg.PhysicalGW4
 	if gw4 == "" {
 		gw4, _ = detectDefaultGateway4()
 	}
-	for _, cidr := range bypass {
-		pfx, err := netip.ParsePrefix(cidr)
-		if err != nil {
-			continue
-		}
+	gw6 := cfg.PhysicalGW6
+	if gw6 == "" {
+		gw6, _ = detectDefaultGateway6()
+	}
+
+	for _, pfx := range bypassPrefixes {
+		maskedCIDR := pfx.Masked().String()
 		if pfx.Addr().Is4() && gw4 != "" {
-			if err := runCmd("route", "-n", "add", "-net", pfx.String(), gw4); err == nil {
-				t.routes = append(t.routes, installedRoute{family: "-inet", cidr: pfx.String()})
+			if err := t.execCmd("route", "-n", "add", "-net", maskedCIDR, gw4); err == nil {
+				t.routes = append(t.routes, installedRoute{Family: "-inet", CIDR: maskedCIDR})
 			}
-		} else if pfx.Addr().Is6() && cfg.PhysicalGW6 != "" {
-			if err := runCmd("route", "-n", "add", "-inet6", "-net", pfx.String(), cfg.PhysicalGW6); err == nil {
-				t.routes = append(t.routes, installedRoute{family: "-inet6", cidr: pfx.String()})
+		} else if pfx.Addr().Is6() && gw6 != "" {
+			if err := t.execCmd("route", "-n", "add", "-inet6", "-net", maskedCIDR, gw6); err == nil {
+				t.routes = append(t.routes, installedRoute{Family: "-inet6", CIDR: maskedCIDR})
 			}
 		}
 	}
@@ -220,24 +305,29 @@ func (t *DarwinTunDevice) ConfigureRoutes(cfg TunConfig) error {
 	// Split-mask IPv4 default hijack (0.0.0.0/1 + 128.0.0.0/1) overrides default route
 	// cleanly without mutating macOS's underlying default gateway entry.
 	for _, split := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
-		if err := runCmd("route", "-n", "add", "-net", split, "-interface", t.name); err != nil {
+		if err := t.execCmd("route", "-n", "add", "-net", split, "-interface", t.name); err != nil {
 			_ = t.cleanupRoutesLocked()
 			return fmt.Errorf("platform: install split route %s: %w", split, err)
 		}
-		t.routes = append(t.routes, installedRoute{family: "-inet", cidr: split})
+		t.routes = append(t.routes, installedRoute{Family: "-inet", CIDR: split})
 	}
 
+	// P1-6: IPv6 split-mask installation fails atomically and rolls back just like IPv4.
 	if cfg.IPv6CIDR != "" {
 		for _, split6 := range []string{"::/1", "8000::/1"} {
-			if err := runCmd("route", "-n", "add", "-inet6", "-net", split6, "-interface", t.name); err == nil {
-				t.routes = append(t.routes, installedRoute{family: "-inet6", cidr: split6})
+			if err := t.execCmd("route", "-n", "add", "-inet6", "-net", split6, "-interface", t.name); err != nil {
+				_ = t.cleanupRoutesLocked()
+				return fmt.Errorf("platform: install ipv6 split route %s: %w", split6, err)
 			}
+			t.routes = append(t.routes, installedRoute{Family: "-inet6", CIDR: split6})
 		}
 	}
+
+	t.persistStateLocked()
 	return nil
 }
 
-// CleanupRoutes removes all routes installed by ConfigureRoutes in reverse order.
+// CleanupRoutes removes all routes installed by ConfigureRoutes in reverse order and clears state.
 func (t *DarwinTunDevice) CleanupRoutes() error {
 	t.routeMu.Lock()
 	defer t.routeMu.Unlock()
@@ -249,16 +339,63 @@ func (t *DarwinTunDevice) cleanupRoutesLocked() error {
 	for i := len(t.routes) - 1; i >= 0; i-- {
 		r := t.routes[i]
 		args := []string{"-n", "delete"}
-		if r.family == "-inet6" {
+		if r.Family == "-inet6" {
 			args = append(args, "-inet6")
 		}
-		args = append(args, "-net", r.cidr)
-		if err := runCmd("route", args...); err != nil && firstErr == nil {
+		args = append(args, "-net", r.CIDR)
+		if err := t.execCmd("route", args...); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	t.routes = nil
+	if t.statePath != "" {
+		_ = os.Remove(t.statePath)
+	}
 	return firstErr
+}
+
+func (t *DarwinTunDevice) persistStateLocked() {
+	if t.statePath == "" || len(t.routes) == 0 {
+		return
+	}
+	st := routeStateFile{
+		Interface: t.name,
+		Routes:    t.routes,
+	}
+	raw, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(t.statePath), 0750)
+	_ = os.WriteFile(t.statePath, raw, 0600)
+}
+
+func (t *DarwinTunDevice) cleanupStaleStateLocked() {
+	if t.statePath == "" {
+		return
+	}
+	raw, err := os.ReadFile(t.statePath)
+	if err != nil {
+		return
+	}
+	var st routeStateFile
+	if err := json.Unmarshal(raw, &st); err != nil {
+		_ = os.Remove(t.statePath)
+		return
+	}
+	for i := len(st.Routes) - 1; i >= 0; i-- {
+		r := st.Routes[i]
+		if r.CIDR == "" {
+			continue
+		}
+		args := []string{"-n", "delete"}
+		if r.Family == "-inet6" {
+			args = append(args, "-inet6")
+		}
+		args = append(args, "-net", r.CIDR)
+		_ = t.execCmd("route", args...)
+	}
+	_ = os.Remove(t.statePath)
 }
 
 // Close cleans up installed routes and closes the underlying utun control descriptor.
@@ -267,7 +404,10 @@ func (t *DarwinTunDevice) Close() error {
 		return nil
 	}
 	_ = t.CleanupRoutes()
-	return unix.Close(t.fd)
+	if t.fd >= 0 {
+		return unix.Close(t.fd)
+	}
+	return nil
 }
 
 func runCmd(name string, args ...string) error {
@@ -280,7 +420,15 @@ func runCmd(name string, args ...string) error {
 }
 
 func detectDefaultGateway4() (string, string) {
-	out, err := exec.Command("route", "-n", "get", "default").CombinedOutput()
+	return detectDefaultGateway("-n", "get", "default")
+}
+
+func detectDefaultGateway6() (string, string) {
+	return detectDefaultGateway("-n", "get", "-inet6", "default")
+}
+
+func detectDefaultGateway(args ...string) (string, string) {
+	out, err := exec.Command("route", args...).CombinedOutput()
 	if err != nil {
 		return "", ""
 	}

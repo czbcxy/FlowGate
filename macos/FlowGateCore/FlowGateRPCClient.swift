@@ -535,8 +535,33 @@ public final class FlowGateDaemonManager: @unchecked Sendable {
         return process?.isRunning ?? false
     }
 
-    /// Searches for the `flowgated` binary in app bundle, executable directory, or workspace dist/.
+    /// Returns the strictly bundled `Contents/MacOS/flowgated` binary inside `bundle.bundleURL`,
+    /// verifying that symlink resolution stays within the app bundle (P1-2).
+    public static func locateBundledDaemonBinary(in bundle: Bundle = .main) -> URL? {
+        let fm = FileManager.default
+        let bundleRoot = bundle.bundleURL.resolvingSymlinksInPath().standardizedFileURL
+        let candidate = bundleRoot
+            .appendingPathComponent("Contents/MacOS/flowgated")
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+
+        let rootPrefix = bundleRoot.path.hasSuffix("/") ? bundleRoot.path : bundleRoot.path + "/"
+        guard candidate.path.hasPrefix(rootPrefix),
+              fm.isExecutableFile(atPath: candidate.path) else {
+            return nil
+        }
+        return candidate
+    }
+
+    /// Searches for the `flowgated` binary.
+    /// In production (non-DEBUG) builds, ONLY the app-bundled binary inside `Bundle.main.bundleURL/Contents/MacOS/`
+    /// is permitted (never environment variables or CWD relative paths).
     public static func locateDaemonBinary(explicitPath: String? = nil) -> URL? {
+        if let bundled = locateBundledDaemonBinary() {
+            return bundled
+        }
+
+        #if DEBUG
         let fm = FileManager.default
         var candidates: [URL] = []
 
@@ -549,9 +574,6 @@ public final class FlowGateDaemonManager: @unchecked Sendable {
         if let bundleExec = Bundle.main.executableURL {
             candidates.append(bundleExec.deletingLastPathComponent().appendingPathComponent("flowgated"))
         }
-        let mainBundleMacOS = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/MacOS/flowgated")
-        candidates.append(mainBundleMacOS)
 
         let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
         candidates.append(cwd.appendingPathComponent("dist/flowgated"))
@@ -563,6 +585,9 @@ public final class FlowGateDaemonManager: @unchecked Sendable {
                 return std
             }
         }
+        #else
+        _ = explicitPath
+        #endif
         return nil
     }
 
@@ -631,19 +656,22 @@ public final class FlowGateDaemonManager: @unchecked Sendable {
         throw FlowGateRPCError.daemonStartupTimeout(readRecentStderr())
     }
 
-    /// Gracefully stops the managed `flowgated` process via RPC shutdown, falling back to SIGTERM.
-    public func stopLocalDaemon(socketPath: String) async {
+    /// Gracefully stops the managed `flowgated` process via RPC shutdown, falling back to
+    /// bounded SIGTERM -> SIGKILL escalation so app exit never hangs (P0-1).
+    public func stopLocalDaemon(socketPath: String, gracefulTimeout: TimeInterval = 1.5) async {
         let client = FlowGateRPCClient(socketPath: socketPath)
         _ = try? await client.shutdown()
 
-        let deadline = Date().addingTimeInterval(2.0)
+        let deadline = Date().addingTimeInterval(max(0.2, gracefulTimeout))
         while Date() < deadline && isManagedProcessRunning {
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
-        terminateImmediately()
+        terminateImmediately(timeout: gracefulTimeout)
     }
 
-    public func terminateImmediately() {
+    /// Terminates the managed daemon with a bounded wait timeout (default 1.5s),
+    /// escalating to `SIGKILL` if it does not exit promptly so UI teardown never blocks.
+    public func terminateImmediately(timeout: TimeInterval = 1.5) {
         lock.lock()
         let proc = process
         let pipe = stderrPipe
@@ -652,9 +680,24 @@ public final class FlowGateDaemonManager: @unchecked Sendable {
         lock.unlock()
 
         pipe?.fileHandleForReading.readabilityHandler = nil
-        if let proc, proc.isRunning {
+        guard let proc else { return }
+
+        if proc.isRunning {
             proc.terminate()
-            proc.waitUntilExit()
+            let deadline = Date().addingTimeInterval(max(0.2, timeout))
+            while proc.isRunning && Date() < deadline {
+                usleep(25_000)
+            }
+            if proc.isRunning {
+                let pid = proc.processIdentifier
+                if pid > 0 {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+                let killDeadline = Date().addingTimeInterval(0.5)
+                while proc.isRunning && Date() < killDeadline {
+                    usleep(20_000)
+                }
+            }
         }
     }
 

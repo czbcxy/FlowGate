@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum HelperInstallStatus: Equatable, Sendable {
@@ -20,12 +21,15 @@ public enum HelperInstallStatus: Equatable, Sendable {
 
 public enum PrivilegedHelperError: Error, LocalizedError, Sendable {
     case daemonBinaryMissing
+    case integrityCheckFailed(String)
     case authorizationCancelledOrFailed(String)
 
     public var errorDescription: String? {
         switch self {
         case .daemonBinaryMissing:
             return "无法定位内置 flowgated 二进制文件，请先完整构建 FlowGate.app"
+        case .integrityCheckFailed(let reason):
+            return "flowgated 二进制完整性校验失败，已拒绝提权安装：\(reason)"
         case .authorizationCancelledOrFailed(let msg):
             return "管理员授权未完成或执行失败：\(msg)"
         }
@@ -164,11 +168,98 @@ public final class PrivilegedHelperManager: Sendable {
         ].joined(separator: " && ")
     }
 
-    /// Runs the one-time administrator authorization prompt via `osascript` to install the TUN helper.
-    public func installHelper(sourceDaemonBinary: URL? = nil, sourceConfigFile: URL? = nil) throws {
+    /// Computes lowercase hex SHA-256 of a local file for helper binary integrity verification.
+    public static func sha256Hex(of fileURL: URL) throws -> String {
+        let data = try Data(contentsOf: fileURL)
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Validates that a candidate `flowgated` binary is safe for privileged installation (P1-2):
+    /// 1. Exists as a regular executable file;
+    /// 2. When `allowedBundleRoot` is given, its symlink-resolved path resides strictly inside that bundle;
+    /// 3. Matches `expectedSHA256` (when provided) to prevent tampered binary substitution;
+    /// 4. Passes strict `codesign --verify --strict` (when `requireValidCodeSignature` is true).
+    public func verifyDaemonBinaryIntegrity(
+        at binaryURL: URL,
+        expectedSHA256: String? = nil,
+        requireValidCodeSignature: Bool = true,
+        allowedBundleRoot: URL? = nil
+    ) throws {
+        let fm = FileManager.default
+        let resolved = binaryURL.resolvingSymlinksInPath().standardizedFileURL
+
+        guard fm.isExecutableFile(atPath: resolved.path) else {
+            throw PrivilegedHelperError.integrityCheckFailed("目标文件不存在或不可执行：\(resolved.path)")
+        }
+
+        if let allowedBundleRoot {
+            let rootResolved = allowedBundleRoot.resolvingSymlinksInPath().standardizedFileURL
+            let prefix = rootResolved.path.hasSuffix("/") ? rootResolved.path : rootResolved.path + "/"
+            guard resolved.path.hasPrefix(prefix) else {
+                throw PrivilegedHelperError.integrityCheckFailed("二进制路径不在受信任的 App Bundle 目录内：\(resolved.path)")
+            }
+        }
+
+        if let expected = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !expected.isEmpty {
+            let actual = try Self.sha256Hex(of: resolved)
+            guard actual == expected else {
+                throw PrivilegedHelperError.integrityCheckFailed("SHA-256 摘要不匹配（期望 \(expected.prefix(16))...，实际 \(actual.prefix(16))...）")
+            }
+        }
+
+        if requireValidCodeSignature {
+            let cs = try runner.run(
+                executable: "/usr/bin/codesign",
+                arguments: ["--verify", "--strict", resolved.path]
+            )
+            guard cs.exitCode == 0 else {
+                throw PrivilegedHelperError.integrityCheckFailed(
+                    "codesign 校验未通过：\(cs.stderr.trimmingCharacters(in: .whitespacesAndNewlines))"
+                )
+            }
+        }
+    }
+
+    /// Runs the one-time administrator authorization prompt via `osascript` to install the TUN helper
+    /// after verifying binary integrity (bundle containment + SHA-256 + codesign).
+    public func installHelper(
+        sourceDaemonBinary: URL? = nil,
+        sourceConfigFile: URL? = nil,
+        expectedSHA256: String? = nil
+    ) throws {
+        let expectedHash = expectedSHA256
+            ?? (Bundle.main.object(forInfoDictionaryKey: "FlowGateDaemonSHA256") as? String)
+
+        #if DEBUG
         guard let bin = sourceDaemonBinary ?? FlowGateDaemonManager.locateDaemonBinary() else {
             throw PrivilegedHelperError.daemonBinaryMissing
         }
+        try verifyDaemonBinaryIntegrity(
+            at: bin,
+            expectedSHA256: expectedHash,
+            requireValidCodeSignature: expectedHash != nil,
+            allowedBundleRoot: nil
+        )
+        #else
+        // Production builds ONLY allow installing the bundled flowgated inside Bundle.main
+        // and require both Info.plist SHA-256 pinning and strict codesign verification.
+        guard let bin = FlowGateDaemonManager.locateBundledDaemonBinary() else {
+            throw PrivilegedHelperError.daemonBinaryMissing
+        }
+        guard let pinnedHash = expectedHash, !pinnedHash.isEmpty else {
+            throw PrivilegedHelperError.integrityCheckFailed("Info.plist 缺少 FlowGateDaemonSHA256 校验摘要")
+        }
+        _ = sourceDaemonBinary
+        try verifyDaemonBinaryIntegrity(
+            at: bin,
+            expectedSHA256: pinnedHash,
+            requireValidCodeSignature: true,
+            allowedBundleRoot: Bundle.main.bundleURL
+        )
+        #endif
+
         let cmd = buildInstallShellCommand(sourceDaemonBinary: bin, sourceConfigFile: sourceConfigFile)
         try executeWithAdministratorPrivileges(
             shellCommand: cmd,

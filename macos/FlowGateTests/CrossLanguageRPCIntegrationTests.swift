@@ -261,6 +261,50 @@ final class CrossLanguageRPCIntegrationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: socketPath), "Socket file should be removed after shutdown")
     }
 
+    // P0-1 Swift + Go end-to-end regression test: stopping flowgated while an active
+    // proxied TCP flow is open must finish promptly (<2.5s) with zero deadlock.
+    func testDaemonRapidStartStopWithActiveProxyFlowDoesNotDeadlock() async throws {
+        let binaryURL = try buildFlowgatedBinary()
+        let client = try await daemonManager.startLocalDaemon(
+            binaryURL: binaryURL,
+            configPath: nil,
+            socketPath: socketPath,
+            listenAddr: "127.0.0.1:0",
+            startupTimeout: 10.0
+        )
+
+        let st = try await client.status()
+        XCTAssertEqual(st.processLookupHealthy, true, "Expected macOS pcblist_n ABI self-check healthy")
+        guard let gwAddr = st.gatewayAddr,
+              let (gwHost, gwPort) = SystemProxyManager.parseHostPort(gwAddr) else {
+            XCTFail("Missing valid gateway address")
+            return
+        }
+
+        let server = try LocalTCPHoldServer()
+        self.holdServer = server
+
+        let activeSock = try Self.openHTTPConnectTunnel(
+            gatewayHost: gwHost,
+            gatewayPort: gwPort,
+            targetAddr: "127.0.0.1:\(server.port)"
+        )
+        defer { Darwin.close(activeSock) }
+
+        let payload = Data("keep-relay-active\n".utf8)
+        _ = payload.withUnsafeBytes { ptr in
+            Darwin.send(activeSock, ptr.baseAddress, ptr.count, 0)
+        }
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        let stopStart = Date()
+        await daemonManager.stopLocalDaemon(socketPath: socketPath, gracefulTimeout: 1.5)
+        let elapsed = Date().timeIntervalSince(stopStart)
+
+        XCTAssertFalse(daemonManager.isManagedProcessRunning, "Managed flowgated should have exited cleanly")
+        XCTAssertLessThan(elapsed, 2.5, "stopLocalDaemon took too long (\(elapsed)s) with active relay connection")
+    }
+
     // MARK: - POSIX Local Test Helpers
 
     private static func allocateUnusedLocalPort() throws -> UInt16 {

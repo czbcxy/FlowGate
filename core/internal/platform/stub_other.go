@@ -21,6 +21,8 @@ type stubProcessLookup struct{}
 
 func NewProcessLookup() ProcessLookup { return &stubProcessLookup{} }
 
+func VerifyProcessLookupABI(lookup ProcessLookup) error { return nil }
+
 func (s *stubProcessLookup) LookupByEndpoint(proto string, localAddr, remoteAddr netip.AddrPort) (*ProcessInfo, error) {
 	return nil, ErrUnsupportedPlatform
 }

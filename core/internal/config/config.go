@@ -6,7 +6,10 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -194,6 +197,17 @@ func DefaultLocalDirectCIDRs() []string {
 	}
 }
 
+// DefaultUserSocketPath returns a per-user Unix Domain Socket path inside os.TempDir()
+// (falling back to /tmp if TMPDIR would exceed macOS AF_UNIX sun_path length limits).
+func DefaultUserSocketPath() string {
+	name := fmt.Sprintf("flowgate-%d.sock", os.Geteuid())
+	p := filepath.Join(os.TempDir(), name)
+	if len(p) < 100 {
+		return p
+	}
+	return filepath.Join("/tmp", name)
+}
+
 // DefaultConfig returns a valid baseline configuration in local_gateway mode.
 func DefaultConfig() *Config {
 	return &Config{
@@ -212,7 +226,7 @@ func DefaultConfig() *Config {
 				BypassRFC1918: true,
 			},
 			RPC: RPCConfig{
-				SocketPath: "/tmp/flowgate-flowgated.sock",
+				SocketPath: DefaultUserSocketPath(),
 				SocketMode: "0660",
 			},
 		},
@@ -268,7 +282,7 @@ func (c *Config) ApplyDefaults() {
 		c.Engine.Utun.IPv4CIDR = "198.18.0.1/15"
 	}
 	if c.Engine.RPC.SocketPath == "" {
-		c.Engine.RPC.SocketPath = "/tmp/flowgate-flowgated.sock"
+		c.Engine.RPC.SocketPath = DefaultUserSocketPath()
 	}
 	if c.Engine.RPC.SocketMode == "" {
 		c.Engine.RPC.SocketMode = "0660"
@@ -349,6 +363,11 @@ func (c *Config) Validate() error {
 	case ModeLocalGateway, ModeUtunTun:
 	default:
 		return fmt.Errorf("invalid engine.mode %q", c.Engine.Mode)
+	}
+	if !c.Engine.LocalGateway.AllowLAN && c.Engine.LocalGateway.ListenAddr != "" {
+		if err := validateLoopbackListenAddr(c.Engine.LocalGateway.ListenAddr); err != nil {
+			return fmt.Errorf("engine.local_gateway.listen_addr %q rejected when allow_lan is false: %w", c.Engine.LocalGateway.ListenAddr, err)
+		}
 	}
 	if c.Engine.Utun.MTU < 576 || c.Engine.Utun.MTU > 9000 {
 		return fmt.Errorf("invalid engine.utun.mtu %d (must be 576..9000)", c.Engine.Utun.MTU)
@@ -537,6 +556,30 @@ func isValidTunnelTarget(target string, tunnels map[string]Tunnel, groups map[st
 		}
 	}
 	return false
+}
+
+// validateLoopbackListenAddr ensures listenAddr binds exclusively to a loopback host
+// ("127.0.0.1", "::1", any 127.0.0.0/8 loopback IP, or "localhost").
+func validateLoopbackListenAddr(listenAddr string) error {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil {
+		return fmt.Errorf("invalid host:port: %w", err)
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return fmt.Errorf("wildcard bind address is not loopback")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("host %q is not a loopback address", host)
+	}
+	if !ip.Unmap().IsLoopback() {
+		return fmt.Errorf("host %q is not a loopback address", host)
+	}
+	return nil
 }
 
 // ParsePortRange parses either a single port ("443") or an inclusive range ("8000-8999").
