@@ -1,0 +1,77 @@
+name: Release macOS App
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build, Test & Package FlowGate.app (macOS arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go from core/go.mod
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      - name: Run Go core tests and vet
+        run: |
+          (cd core && go test -race -count=1 ./... && go vet ./...)
+
+      - name: Run Swift unit and cross-language RPC integration tests
+        run: |
+          swift test --package-path macos
+
+      - name: Build FlowGate.app bundle
+        run: |
+          ./scripts/build-macos-app.sh
+
+      - name: Package ZIP, DMG, and SHA256SUMS
+        run: |
+          set -euo pipefail
+          ditto -c -k --sequesterRsrc --keepParent dist/FlowGate.app dist/FlowGate-macOS-arm64.zip
+
+          DMG_STAGE="$(mktemp -d)"
+          trap 'rm -rf "${DMG_STAGE}"' EXIT
+          cp -R dist/FlowGate.app "${DMG_STAGE}/FlowGate.app"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+
+          rm -f dist/FlowGate-macOS-arm64.dmg
+          hdiutil create \
+            -volname "FlowGate" \
+            -srcfolder "${DMG_STAGE}" \
+            -ov \
+            -format UDZO \
+            dist/FlowGate-macOS-arm64.dmg
+
+          (cd dist && shasum -a 256 FlowGate-macOS-arm64.zip FlowGate-macOS-arm64.dmg > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlowGate-macOS-arm64
+          path: |
+            dist/FlowGate-macOS-arm64.zip
+            dist/FlowGate-macOS-arm64.dmg
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/FlowGate-macOS-arm64.zip
+            dist/FlowGate-macOS-arm64.dmg
+            dist/SHA256SUMS.txt

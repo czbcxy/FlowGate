@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-FlowGate is a clean-room original project with zero GPL/AGPL dependencies. The Go routing core (`core/`) uses only OSI-approved permissive open-source packages (Apache-2.0 and BSD-3-Clause), listed below together with their copyright and license notices.
+FlowGate is a clean-room original project with zero GPL/AGPL dependencies. The Go routing core (`core/`) uses only OSI-approved permissive open-source packages (Apache-2.0, MIT, BSD-2-Clause, and BSD-3-Clause), listed below together with their copyright and license notices.
 
 ---
 
@@ -31,6 +31,21 @@ FlowGate is a clean-room original project with zero GPL/AGPL dependencies. The G
 - **License**: BSD 3-Clause License
 - **Copyright**: Copyright (c) 2009 The Go Authors
 - **Usage**: macOS BSD `sysctl`, `AF_SYSTEM` `utun` control sockets, `IP_BOUND_IF`, `AF_ROUTE`, and `LOCAL_PEERCRED` syscalls.
+
+### 6. Go Extended Cryptography (`golang.org/x/crypto`)
+- **License**: BSD 3-Clause License
+- **Copyright**: Copyright (c) 2009 The Go Authors
+- **Usage**: AEAD ChaCha20-Poly1305 (`chacha20poly1305`), HKDF (`hkdf`), and SHAKE128 (`sha3`) primitives for clean-room Shadowsocks and VMess AEAD transports.
+
+### 7. Gorilla WebSocket (`github.com/gorilla/websocket`)
+- **License**: BSD 2-Clause License
+- **Copyright**: Copyright (c) 2013 The Gorilla WebSocket Authors
+- **Usage**: RFC 6455 WebSocket framing over TLS/TCP connections for Trojan, VLESS, and VMess WebSocket transports.
+
+### 8. Go YAML v3 (`gopkg.in/yaml.v3`)
+- **License**: MIT License and Apache License 2.0
+- **Copyright**: Copyright (c) 2006-2011 Kirill Simonov; Copyright (c) 2011-2019 Canonical Ltd.
+- **Usage**: YAML subscription profile (`proxies:`) parsing.
 
 ---
 

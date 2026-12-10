@@ -364,6 +364,69 @@ func (s *Server) dispatch(req Request) Response {
 		}
 		return Response{ID: req.ID, OK: true, Result: cfg}
 
+	case "import_subscription":
+		var p engine.ImportSubscriptionRequest
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return Response{ID: req.ID, OK: false, Error: err.Error()}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		res, err := s.engine.ImportSubscription(ctx, p)
+		cancel()
+		if err != nil {
+			return Response{ID: req.ID, OK: false, Error: err.Error()}
+		}
+		return Response{ID: req.ID, OK: true, Result: res}
+
+	case "refresh_subscription":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil || p.ID == "" {
+			return Response{ID: req.ID, OK: false, Error: "missing subscription id"}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		res, err := s.engine.RefreshSubscription(ctx, p.ID)
+		cancel()
+		if err != nil {
+			return Response{ID: req.ID, OK: false, Error: err.Error()}
+		}
+		return Response{ID: req.ID, OK: true, Result: res}
+
+	case "delete_subscription":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil || p.ID == "" {
+			return Response{ID: req.ID, OK: false, Error: "missing subscription id"}
+		}
+		cfg, err := s.engine.DeleteSubscription(p.ID)
+		if err != nil {
+			return Response{ID: req.ID, OK: false, Error: err.Error()}
+		}
+		return Response{ID: req.ID, OK: true, Result: cfg}
+
+	case "probe_local_proxies":
+		var p struct {
+			Ports []int `json:"ports"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		cands := s.engine.ProbeLocalProxies(ctx, p.Ports)
+		cancel()
+		return Response{ID: req.ID, OK: true, Result: cands}
+
+	case "diagnose_all":
+		var p struct {
+			TunnelIDs   []string `json:"tunnel_ids"`
+			ProbeTarget string   `json:"probe_target"`
+			TimeoutMS   int      `json:"timeout_ms"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		reports := s.engine.DiagnoseAll(ctx, p.TunnelIDs, p.ProbeTarget, p.TimeoutMS)
+		cancel()
+		return Response{ID: req.ID, OK: true, Result: reports}
+
 	case "shutdown":
 		return Response{ID: req.ID, OK: true, Result: map[string]string{"status": "shutting_down"}}
 

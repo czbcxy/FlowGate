@@ -6,6 +6,7 @@ import SwiftUI
 
 public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     case overview
+    case subscriptions
     case policies
     case tunnels
     case diagnostics
@@ -16,6 +17,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     public var title: String {
         switch self {
         case .overview: return "概览"
+        case .subscriptions: return "订阅"
         case .policies: return "流向策略"
         case .tunnels: return "出口通道"
         case .diagnostics: return "连通性诊断"
@@ -26,6 +28,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     public var iconName: String {
         switch self {
         case .overview: return "gauge.with.dots.needle.33percent"
+        case .subscriptions: return "tray.and.arrow.down"
         case .policies: return "arrow.triangle.branch"
         case .tunnels: return "point.3.connected.trianglepath.dotted"
         case .diagnostics: return "stethoscope"
@@ -69,6 +72,14 @@ public final class FlowGateViewModel: ObservableObject {
     @Published public var diagnosingTunnelIDs: Set<String> = []
     @Published public var explainResult: ExplainResult?
     @Published public var isExplaining: Bool = false
+
+    // Subscriptions & local proxy probing
+    @Published public var isImportingSubscription: Bool = false
+    @Published public var refreshingSubscriptionIDs: Set<String> = []
+    @Published public var isProbingLocalProxies: Bool = false
+    @Published public var detectedLocalProxies: [LocalProxyCandidate] = []
+    @Published public var hasProbedLocalProxies: Bool = false
+    @Published public var isBatchDiagnosing: Bool = false
 
     // System integrations
     @Published public var installedApps: [InstalledAppInfo] = []
@@ -507,6 +518,190 @@ public final class FlowGateViewModel: ObservableObject {
             updated.defaultTarget = "DIRECT"
         }
         await commitConfig(updated, successMessage: "已删除通道组。")
+    }
+
+    // MARK: - Subscription Import, Refresh, Local Probe & Batch Testing
+
+    public func importSubscription(
+        input: String,
+        name: String = "",
+        strategy: GroupStrategy = .lowestRTT,
+        setAsDefault: Bool = true
+    ) async -> Bool {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            showBanner(.warning, "请先粘贴订阅链接（https://...）或节点分享链接。")
+            return false
+        }
+        guard isEngineConnected else {
+            showBanner(.warning, "核心引擎未连接，请先启动引擎。")
+            return false
+        }
+
+        isImportingSubscription = true
+        defer { isImportingSubscription = false }
+
+        let lines = trimmed.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let isSingleHTTPURL = lines.count == 1 && (trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://"))
+        let customName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        do {
+            let res = try await rpcClient.importSubscription(
+                url: isSingleHTTPURL ? trimmed : nil,
+                rawText: isSingleHTTPURL ? nil : trimmed,
+                name: customName.isEmpty ? nil : customName,
+                strategy: strategy,
+                setAsDefault: setAsDefault
+            )
+            config = res.config
+            try? configStore.save(res.config)
+            status = try await rpcClient.status()
+
+            var msg = "已导入订阅「\(res.subscription.name)」：共 \(res.subscription.supportedCount) 个可用节点"
+            if res.subscription.unsupportedCount > 0 {
+                msg += "（另有 \(res.subscription.unsupportedCount) 个未内置协议节点已标注）"
+            }
+            if let grp = res.group {
+                msg += "，已生成通道组「\(grp.name)」。"
+            }
+            showBanner(.success, msg)
+            return true
+        } catch {
+            showBanner(.error, "导入订阅失败：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    public func refreshSubscription(id: String) async {
+        guard isEngineConnected else {
+            showBanner(.warning, "核心引擎未连接，无法刷新订阅。")
+            return
+        }
+        refreshingSubscriptionIDs.insert(id)
+        defer { refreshingSubscriptionIDs.remove(id) }
+
+        do {
+            let res = try await rpcClient.refreshSubscription(id: id)
+            config = res.config
+            try? configStore.save(res.config)
+            status = try await rpcClient.status()
+            showBanner(.success, "订阅「\(res.subscription.name)」已刷新：\(res.subscription.supportedCount) 个可用节点。")
+        } catch {
+            showBanner(.error, "刷新订阅失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func deleteSubscription(id: String) async {
+        guard isEngineConnected else {
+            showBanner(.warning, "核心引擎未连接，无法删除订阅。")
+            return
+        }
+        do {
+            let nextCfg = try await rpcClient.deleteSubscription(id: id)
+            config = nextCfg
+            try? configStore.save(nextCfg)
+            status = try await rpcClient.status()
+            showBanner(.info, "已删除订阅及其关联节点和通道组。")
+        } catch {
+            showBanner(.error, "删除订阅失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func probeLocalProxies() async {
+        guard isEngineConnected else {
+            showBanner(.warning, "核心引擎未连接，无法探测本地代理端口。")
+            return
+        }
+        isProbingLocalProxies = true
+        defer { isProbingLocalProxies = false }
+
+        do {
+            let found = try await rpcClient.probeLocalProxies()
+            detectedLocalProxies = found
+            hasProbedLocalProxies = true
+            if found.isEmpty {
+                showBanner(.info, "未在常见本地端口（7890/7897/1080/10808 等）探测到运行中的其他本地代理。")
+            } else {
+                showBanner(.success, "探测到 \(found.count) 个可用本地代理端口，可一键接入 FlowGate。")
+            }
+        } catch {
+            showBanner(.error, "探测本地代理端口失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func importLocalProxyCandidate(_ cand: LocalProxyCandidate, setAsDefault: Bool = false) async {
+        let tunnelType: TunnelType = cand.protocolName.lowercased() == "socks5" ? .socks5 : .http
+        let id = "local-\(cand.protocolName.lowercased())-\(cand.port)"
+        let tunnel = TunnelConfig(
+            id: id,
+            name: cand.label,
+            type: tunnelType,
+            address: cand.address,
+            udpEnabled: tunnelType == .socks5,
+            quicFastReject: tunnelType != .socks5,
+            dialTimeoutMS: 5000
+        )
+        var updated = config
+        if let idx = updated.tunnels.firstIndex(where: { $0.id == id }) {
+            updated.tunnels[idx] = tunnel
+        } else {
+            updated.tunnels.append(tunnel)
+        }
+        if setAsDefault {
+            updated.defaultTarget = id
+        }
+        await commitConfig(updated, successMessage: "已一键接入本地代理「\(cand.address)」(\(tunnelType.displayName))。")
+    }
+
+    public func setDefaultTarget(_ targetID: String, label: String) async {
+        var updated = config
+        updated.defaultTarget = targetID
+        await commitConfig(updated, successMessage: "已将默认出口切换为「\(label)」。")
+    }
+
+    public func openNewPolicyForTarget(_ targetID: String, label: String) {
+        let draft = PolicyConfig(
+            id: "policy-\(UUID().uuidString.prefix(8).lowercased())",
+            name: "分流至 \(label)",
+            enabled: true,
+            description: "由订阅节点快捷创建",
+            match: PolicyMatchConfig(includeDescendants: true),
+            target: targetID
+        )
+        selectedSection = .policies
+        openNewPolicySheet(prefilled: draft)
+    }
+
+    public func tunnels(forSubscriptionID subID: String) -> [TunnelConfig] {
+        config.tunnels.filter { $0.subscriptionID == subID }
+    }
+
+    public func diagnoseTunnelsBatch(ids: [String], probeTarget: String = "1.1.1.1:443") async {
+        guard !ids.isEmpty else { return }
+        guard isEngineConnected else {
+            showBanner(.warning, "核心引擎未运行，无法执行批量测速。")
+            return
+        }
+        isBatchDiagnosing = true
+        for id in ids {
+            diagnosingTunnelIDs.insert(id)
+        }
+        defer {
+            isBatchDiagnosing = false
+            for id in ids {
+                diagnosingTunnelIDs.remove(id)
+            }
+        }
+        do {
+            let reports = try await rpcClient.diagnoseAll(tunnelIDs: ids, probeTarget: probeTarget, timeoutMS: 6000)
+            for rep in reports {
+                diagnosticReports[rep.tunnelID] = rep
+            }
+            let healthyCount = reports.filter(\.healthy).count
+            showBanner(.info, "批量测速完成：\(healthyCount)/\(reports.count) 个节点连通正常。")
+        } catch {
+            showBanner(.error, "批量测速失败：\(error.localizedDescription)")
+        }
     }
 
     // MARK: - Diagnostics & Explain

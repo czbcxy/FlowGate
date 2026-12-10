@@ -4,6 +4,7 @@
 package config
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -23,14 +24,21 @@ const (
 	TargetDirect = "DIRECT"
 	TargetReject = "REJECT"
 
-	TunnelTypeDirect  = "direct"
-	TunnelTypeReject  = "reject"
-	TunnelTypeSOCKS5  = "socks5"
-	TunnelTypeSOCKS4  = "socks4"
-	TunnelTypeSOCKS4a = "socks4a"
-	TunnelTypeHTTP    = "http"
-	TunnelTypeHTTPS   = "https"
-	TunnelTypeChain   = "chain"
+	TunnelTypeDirect      = "direct"
+	TunnelTypeReject      = "reject"
+	TunnelTypeSOCKS5      = "socks5"
+	TunnelTypeSOCKS4      = "socks4"
+	TunnelTypeSOCKS4a     = "socks4a"
+	TunnelTypeHTTP        = "http"
+	TunnelTypeHTTPS       = "https"
+	TunnelTypeShadowsocks = "shadowsocks"
+	TunnelTypeTrojan      = "trojan"
+	TunnelTypeVLESS       = "vless"
+	TunnelTypeVMess       = "vmess"
+	TunnelTypeChain       = "chain"
+
+	TransportTCP = "tcp"
+	TransportWS  = "ws"
 
 	StrategyFailover       = "failover"
 	StrategyLowestRTT      = "lowest_rtt"
@@ -42,15 +50,45 @@ const (
 
 // Config is the root FlowGate declarative configuration document.
 type Config struct {
-	SchemaVersion    string        `json:"schema_version"`
-	ProfileName      string        `json:"profile_name,omitempty"`
-	Engine           EngineConfig  `json:"engine"`
-	DNS              DNSConfig     `json:"dns"`
-	LocalDirectCIDRs []string      `json:"local_direct_cidrs,omitempty"`
-	Tunnels          []Tunnel      `json:"tunnels"`
-	TunnelGroups     []TunnelGroup `json:"tunnel_groups,omitempty"`
-	Policies         []Policy      `json:"policies"`
-	DefaultTarget    string        `json:"default_target"`
+	SchemaVersion    string               `json:"schema_version"`
+	ProfileName      string               `json:"profile_name,omitempty"`
+	Engine           EngineConfig         `json:"engine"`
+	DNS              DNSConfig            `json:"dns"`
+	LocalDirectCIDRs []string             `json:"local_direct_cidrs,omitempty"`
+	Subscriptions    []SubscriptionConfig `json:"subscriptions,omitempty"`
+	Tunnels          []Tunnel             `json:"tunnels"`
+	TunnelGroups     []TunnelGroup        `json:"tunnel_groups,omitempty"`
+	Policies         []Policy             `json:"policies"`
+	DefaultTarget    string               `json:"default_target"`
+}
+
+// UnsupportedNode describes a node encountered during subscription parsing whose protocol,
+// cipher, or transport is not natively supported by FlowGate's clean-room dialers.
+type UnsupportedNode struct {
+	Name              string `json:"name"`
+	Protocol          string `json:"protocol"`
+	UnsupportedReason string `json:"unsupported_reason"`
+}
+
+// SubscriptionConfig stores a persisted remote or text-imported subscription profile
+// along with parsed traffic quota, expiration, and node counts.
+type SubscriptionConfig struct {
+	ID                string            `json:"id"`
+	Name              string            `json:"name"`
+	URL               string            `json:"url,omitempty"`
+	NodePrefix        string            `json:"node_prefix,omitempty"`
+	GroupID           string            `json:"group_id,omitempty"`
+	UploadBytes       uint64            `json:"upload_bytes,omitempty"`
+	DownloadBytes     uint64            `json:"download_bytes,omitempty"`
+	UsedBytes         uint64            `json:"used_bytes,omitempty"`
+	TotalBytes        uint64            `json:"total_bytes,omitempty"`
+	ExpireUnix        int64             `json:"expire_unix,omitempty"`
+	UpdateIntervalHrs int               `json:"update_interval_hrs,omitempty"`
+	UpdatedAt         string            `json:"updated_at,omitempty"`
+	NodeCount         int               `json:"node_count"`
+	SupportedCount    int               `json:"supported_count"`
+	UnsupportedCount  int               `json:"unsupported_count"`
+	UnsupportedNodes  []UnsupportedNode `json:"unsupported_nodes,omitempty"`
 }
 
 // EngineConfig configures the dual-gear routing runtime and RPC server.
@@ -119,24 +157,39 @@ type SniffingConfig struct {
 
 // TLSConfig configures upstream TLS for HTTPS CONNECT or secure tunnels.
 type TLSConfig struct {
-	Enabled            bool   `json:"enabled"`
-	ServerName         string `json:"server_name,omitempty"`
-	InsecureSkipVerify bool   `json:"insecure_skip_verify,omitempty"`
+	Enabled            bool     `json:"enabled"`
+	ServerName         string   `json:"server_name,omitempty"`
+	InsecureSkipVerify bool     `json:"insecure_skip_verify,omitempty"`
+	ALPN               []string `json:"alpn,omitempty"`
+}
+
+// TransportConfig configures optional stream framing such as WebSocket for Trojan/VLESS/VMess.
+type TransportConfig struct {
+	Type    string            `json:"type,omitempty"` // "tcp" (default) or "ws"
+	Path    string            `json:"path,omitempty"`
+	Host    string            `json:"host,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
 }
 
 // Tunnel defines an outbound exit tunnel (出口通道) or an N-hop chain.
 type Tunnel struct {
-	ID             string    `json:"id"`
-	Name           string    `json:"name"`
-	Type           string    `json:"type"`
-	Address        string    `json:"address,omitempty"`
-	Username       string    `json:"username,omitempty"`
-	Password       string    `json:"password,omitempty"`
-	TLS            TLSConfig `json:"tls,omitempty"`
-	UDPEnabled     bool      `json:"udp_enabled,omitempty"`
-	QUICFastReject bool      `json:"quic_fast_reject,omitempty"`
-	Chain          []string  `json:"chain,omitempty"`
-	DialTimeoutMS  int       `json:"dial_timeout_ms,omitempty"`
+	ID             string           `json:"id"`
+	Name           string           `json:"name"`
+	Type           string           `json:"type"`
+	Address        string           `json:"address,omitempty"`
+	Username       string           `json:"username,omitempty"`
+	Password       string           `json:"password,omitempty"`
+	Cipher         string           `json:"cipher,omitempty"`
+	UUID           string           `json:"uuid,omitempty"`
+	AlterID        int              `json:"alter_id,omitempty"`
+	Flow           string           `json:"flow,omitempty"`
+	TLS            TLSConfig        `json:"tls,omitempty"`
+	Transport      *TransportConfig `json:"transport,omitempty"`
+	UDPEnabled     bool             `json:"udp_enabled,omitempty"`
+	QUICFastReject bool             `json:"quic_fast_reject,omitempty"`
+	Chain          []string         `json:"chain,omitempty"`
+	DialTimeoutMS  int              `json:"dial_timeout_ms,omitempty"`
+	SubscriptionID string           `json:"subscription_id,omitempty"`
 }
 
 // TunnelGroup defines a logical group of exit tunnels (通道组) with scheduling policy.
@@ -430,6 +483,49 @@ func (c *Config) Validate() error {
 			if t.Address == "" {
 				return fmt.Errorf("tunnel %q (%s) requires address", t.ID, t.Type)
 			}
+		case TunnelTypeShadowsocks:
+			if t.Address == "" {
+				return fmt.Errorf("tunnel %q (shadowsocks) requires address", t.ID)
+			}
+			if _, ok := NormalizeShadowsocksCipher(t.Cipher); !ok {
+				return fmt.Errorf("tunnel %q (shadowsocks) has unsupported cipher %q", t.ID, t.Cipher)
+			}
+			if t.Password == "" {
+				return fmt.Errorf("tunnel %q (shadowsocks) requires password", t.ID)
+			}
+		case TunnelTypeTrojan:
+			if t.Address == "" {
+				return fmt.Errorf("tunnel %q (trojan) requires address", t.ID)
+			}
+			if t.Password == "" {
+				return fmt.Errorf("tunnel %q (trojan) requires password", t.ID)
+			}
+			if err := validateTransport(t.ID, t.Transport); err != nil {
+				return err
+			}
+		case TunnelTypeVLESS:
+			if t.Address == "" {
+				return fmt.Errorf("tunnel %q (vless) requires address", t.ID)
+			}
+			if _, err := ParseUUID(t.UUID); err != nil {
+				return fmt.Errorf("tunnel %q (vless) invalid uuid: %w", t.ID, err)
+			}
+			if err := validateTransport(t.ID, t.Transport); err != nil {
+				return err
+			}
+		case TunnelTypeVMess:
+			if t.Address == "" {
+				return fmt.Errorf("tunnel %q (vmess) requires address", t.ID)
+			}
+			if _, err := ParseUUID(t.UUID); err != nil {
+				return fmt.Errorf("tunnel %q (vmess) invalid uuid: %w", t.ID, err)
+			}
+			if _, ok := NormalizeVMessCipher(t.Cipher); !ok {
+				return fmt.Errorf("tunnel %q (vmess) has unsupported cipher %q", t.ID, t.Cipher)
+			}
+			if err := validateTransport(t.ID, t.Transport); err != nil {
+				return err
+			}
 		case TunnelTypeChain:
 			if len(t.Chain) < 2 {
 				return fmt.Errorf("chain tunnel %q requires at least 2 hops", t.ID)
@@ -438,6 +534,20 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("tunnel %q has unknown type %q", t.ID, t.Type)
 		}
 		tunnelMap[t.ID] = t
+	}
+
+	seenSub := make(map[string]bool, len(c.Subscriptions))
+	for _, s := range c.Subscriptions {
+		if s.ID == "" {
+			return fmt.Errorf("subscription id must not be empty")
+		}
+		if seenSub[s.ID] {
+			return fmt.Errorf("duplicate subscription id %q", s.ID)
+		}
+		seenSub[s.ID] = true
+		if strings.TrimSpace(s.Name) == "" {
+			return fmt.Errorf("subscription %q requires name", s.ID)
+		}
 	}
 
 	// Validate chain tunnel references and detect cycles.
@@ -605,5 +715,60 @@ func ParsePortRange(spec string) (uint16, uint16, error) {
 		return uint16(start), uint16(end), nil
 	default:
 		return 0, 0, fmt.Errorf("invalid port spec: %q", spec)
+	}
+}
+
+// ParseUUID parses a canonical 36-char hyphenated or 32-char hex UUID into 16 raw bytes.
+func ParseUUID(s string) ([16]byte, error) {
+	var out [16]byte
+	cleaned := strings.ReplaceAll(strings.TrimSpace(s), "-", "")
+	if len(cleaned) != 32 {
+		return out, fmt.Errorf("expected 32 hex chars in UUID, got %d", len(cleaned))
+	}
+	b, err := hex.DecodeString(cleaned)
+	if err != nil || len(b) != 16 {
+		return out, fmt.Errorf("invalid hex in UUID %q", s)
+	}
+	copy(out[:], b)
+	return out, nil
+}
+
+// NormalizeShadowsocksCipher validates and canonicalizes supported AEAD Shadowsocks ciphers.
+func NormalizeShadowsocksCipher(cipher string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(cipher)) {
+	case "aes-128-gcm":
+		return "aes-128-gcm", true
+	case "aes-256-gcm":
+		return "aes-256-gcm", true
+	case "chacha20-poly1305", "chacha20-ietf-poly1305":
+		return "chacha20-poly1305", true
+	default:
+		return "", false
+	}
+}
+
+// NormalizeVMessCipher validates and canonicalizes supported VMess AEAD ciphers.
+func NormalizeVMessCipher(cipher string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(cipher)) {
+	case "", "auto", "aes-128-gcm":
+		return "aes-128-gcm", true
+	case "chacha20-poly1305", "chacha20-ietf-poly1305":
+		return "chacha20-poly1305", true
+	case "none", "zero":
+		return "none", true
+	default:
+		return "", false
+	}
+}
+
+func validateTransport(tunnelID string, tr *TransportConfig) error {
+	if tr == nil || tr.Type == "" {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(tr.Type)) {
+	case TransportTCP, TransportWS:
+		return nil
+	default:
+		return fmt.Errorf("tunnel %q has unsupported transport %q (supported: tcp, ws)", tunnelID, tr.Type)
 	}
 }

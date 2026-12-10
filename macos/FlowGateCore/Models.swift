@@ -95,6 +95,10 @@ public enum TunnelType: String, Codable, CaseIterable, Sendable, Identifiable {
     case socks4a = "socks4a"
     case http = "http"
     case https = "https"
+    case shadowsocks = "shadowsocks"
+    case trojan = "trojan"
+    case vless = "vless"
+    case vmess = "vmess"
     case chain = "chain"
     case direct = "direct"
     case reject = "reject"
@@ -108,14 +112,25 @@ public enum TunnelType: String, Codable, CaseIterable, Sendable, Identifiable {
         case .socks4a: return "SOCKS4a"
         case .http: return "HTTP"
         case .https: return "HTTPS"
+        case .shadowsocks: return "Shadowsocks"
+        case .trojan: return "Trojan"
+        case .vless: return "VLESS"
+        case .vmess: return "VMess"
         case .chain: return "多跳串联链"
         case .direct: return "直连"
         case .reject: return "拦截"
         }
     }
 
+    public var shortBadge: String {
+        switch self {
+        case .shadowsocks: return "SS"
+        default: return displayName
+        }
+    }
+
     public static var singleHopCases: [TunnelType] {
-        [.socks5, .socks4a, .socks4, .http, .https]
+        [.shadowsocks, .trojan, .vless, .vmess, .socks5, .socks4a, .socks4, .http, .https]
     }
 }
 
@@ -157,6 +172,7 @@ public struct FlowGateConfig: Codable, Equatable, Sendable {
     public var engine: EngineConfig
     public var dns: DNSConfig
     public var localDirectCIDRs: [String]?
+    public var subscriptions: [SubscriptionConfig]?
     public var tunnels: [TunnelConfig]
     public var tunnelGroups: [TunnelGroupConfig]?
     public var policies: [PolicyConfig]
@@ -168,6 +184,7 @@ public struct FlowGateConfig: Codable, Equatable, Sendable {
         case engine
         case dns
         case localDirectCIDRs = "local_direct_cidrs"
+        case subscriptions
         case tunnels
         case tunnelGroups = "tunnel_groups"
         case policies
@@ -180,6 +197,7 @@ public struct FlowGateConfig: Codable, Equatable, Sendable {
         engine: EngineConfig = EngineConfig(),
         dns: DNSConfig = DNSConfig(),
         localDirectCIDRs: [String]? = FlowGateConfig.defaultLocalDirectCIDRs,
+        subscriptions: [SubscriptionConfig]? = nil,
         tunnels: [TunnelConfig] = [],
         tunnelGroups: [TunnelGroupConfig]? = [],
         policies: [PolicyConfig] = [],
@@ -190,6 +208,7 @@ public struct FlowGateConfig: Codable, Equatable, Sendable {
         self.engine = engine
         self.dns = dns
         self.localDirectCIDRs = localDirectCIDRs
+        self.subscriptions = subscriptions
         self.tunnels = tunnels
         self.tunnelGroups = tunnelGroups
         self.policies = policies
@@ -501,17 +520,20 @@ public struct TLSConfig: Codable, Equatable, Sendable {
     public var enabled: Bool
     public var serverName: String?
     public var insecureSkipVerify: Bool
+    public var alpn: [String]?
 
     enum CodingKeys: String, CodingKey {
         case enabled
         case serverName = "server_name"
         case insecureSkipVerify = "insecure_skip_verify"
+        case alpn
     }
 
-    public init(enabled: Bool = false, serverName: String? = nil, insecureSkipVerify: Bool = false) {
+    public init(enabled: Bool = false, serverName: String? = nil, insecureSkipVerify: Bool = false, alpn: [String]? = nil) {
         self.enabled = enabled
         self.serverName = serverName
         self.insecureSkipVerify = insecureSkipVerify
+        self.alpn = alpn
     }
 
     public init(from decoder: Decoder) throws {
@@ -519,6 +541,219 @@ public struct TLSConfig: Codable, Equatable, Sendable {
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         self.serverName = try c.decodeIfPresent(String.self, forKey: .serverName)
         self.insecureSkipVerify = try c.decodeIfPresent(Bool.self, forKey: .insecureSkipVerify) ?? false
+        self.alpn = try c.decodeIfPresent([String].self, forKey: .alpn)
+    }
+}
+
+public struct TransportConfig: Codable, Equatable, Sendable {
+    public var type: String
+    public var path: String?
+    public var host: String?
+    public var headers: [String: String]?
+
+    public init(type: String = "tcp", path: String? = nil, host: String? = nil, headers: [String: String]? = nil) {
+        self.type = type
+        self.path = path
+        self.host = host
+        self.headers = headers
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.type = try c.decodeIfPresent(String.self, forKey: .type) ?? "tcp"
+        self.path = try c.decodeIfPresent(String.self, forKey: .path)
+        self.host = try c.decodeIfPresent(String.self, forKey: .host)
+        self.headers = try c.decodeIfPresent([String: String].self, forKey: .headers)
+    }
+}
+
+public struct UnsupportedNode: Codable, Equatable, Sendable, Identifiable {
+    public var name: String
+    public var protocolName: String
+    public var unsupportedReason: String
+
+    public var id: String { "\(protocolName)-\(name)-\(unsupportedReason)" }
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case protocolName = "protocol"
+        case unsupportedReason = "unsupported_reason"
+    }
+
+    public init(name: String, protocolName: String, unsupportedReason: String) {
+        self.name = name
+        self.protocolName = protocolName
+        self.unsupportedReason = unsupportedReason
+    }
+}
+
+public struct SubscriptionConfig: Codable, Equatable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    public var url: String?
+    public var nodePrefix: String?
+    public var groupID: String?
+    public var uploadBytes: UInt64
+    public var downloadBytes: UInt64
+    public var usedBytes: UInt64
+    public var totalBytes: UInt64
+    public var expireUnix: Int64
+    public var updateIntervalHrs: Int
+    public var updatedAt: String?
+    public var nodeCount: Int
+    public var supportedCount: Int
+    public var unsupportedCount: Int
+    public var unsupportedNodes: [UnsupportedNode]?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case url
+        case nodePrefix = "node_prefix"
+        case groupID = "group_id"
+        case uploadBytes = "upload_bytes"
+        case downloadBytes = "download_bytes"
+        case usedBytes = "used_bytes"
+        case totalBytes = "total_bytes"
+        case expireUnix = "expire_unix"
+        case updateIntervalHrs = "update_interval_hrs"
+        case updatedAt = "updated_at"
+        case nodeCount = "node_count"
+        case supportedCount = "supported_count"
+        case unsupportedCount = "unsupported_count"
+        case unsupportedNodes = "unsupported_nodes"
+    }
+
+    public init(
+        id: String,
+        name: String,
+        url: String? = nil,
+        nodePrefix: String? = nil,
+        groupID: String? = nil,
+        uploadBytes: UInt64 = 0,
+        downloadBytes: UInt64 = 0,
+        usedBytes: UInt64 = 0,
+        totalBytes: UInt64 = 0,
+        expireUnix: Int64 = 0,
+        updateIntervalHrs: Int = 0,
+        updatedAt: String? = nil,
+        nodeCount: Int = 0,
+        supportedCount: Int = 0,
+        unsupportedCount: Int = 0,
+        unsupportedNodes: [UnsupportedNode]? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.url = url
+        self.nodePrefix = nodePrefix
+        self.groupID = groupID
+        self.uploadBytes = uploadBytes
+        self.downloadBytes = downloadBytes
+        self.usedBytes = usedBytes
+        self.totalBytes = totalBytes
+        self.expireUnix = expireUnix
+        self.updateIntervalHrs = updateIntervalHrs
+        self.updatedAt = updatedAt
+        self.nodeCount = nodeCount
+        self.supportedCount = supportedCount
+        self.unsupportedCount = unsupportedCount
+        self.unsupportedNodes = unsupportedNodes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.url = try c.decodeIfPresent(String.self, forKey: .url)
+        self.nodePrefix = try c.decodeIfPresent(String.self, forKey: .nodePrefix)
+        self.groupID = try c.decodeIfPresent(String.self, forKey: .groupID)
+        self.uploadBytes = try c.decodeIfPresent(UInt64.self, forKey: .uploadBytes) ?? 0
+        self.downloadBytes = try c.decodeIfPresent(UInt64.self, forKey: .downloadBytes) ?? 0
+        self.usedBytes = try c.decodeIfPresent(UInt64.self, forKey: .usedBytes) ?? 0
+        self.totalBytes = try c.decodeIfPresent(UInt64.self, forKey: .totalBytes) ?? 0
+        self.expireUnix = try c.decodeIfPresent(Int64.self, forKey: .expireUnix) ?? 0
+        self.updateIntervalHrs = try c.decodeIfPresent(Int.self, forKey: .updateIntervalHrs) ?? 0
+        self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
+        self.nodeCount = try c.decodeIfPresent(Int.self, forKey: .nodeCount) ?? 0
+        self.supportedCount = try c.decodeIfPresent(Int.self, forKey: .supportedCount) ?? 0
+        self.unsupportedCount = try c.decodeIfPresent(Int.self, forKey: .unsupportedCount) ?? 0
+        self.unsupportedNodes = try c.decodeIfPresent([UnsupportedNode].self, forKey: .unsupportedNodes)
+    }
+
+    public var hostDisplay: String {
+        guard let raw = url, !raw.isEmpty, let parsed = URL(string: raw), let host = parsed.host else {
+            return "本地文本导入"
+        }
+        return host
+    }
+
+    public var usageFraction: Double {
+        guard totalBytes > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(usedBytes) / Double(totalBytes)))
+    }
+}
+
+public struct SubscriptionImportResult: Codable, Equatable, Sendable {
+    public var subscription: SubscriptionConfig
+    public var importedTunnels: [TunnelConfig]
+    public var group: TunnelGroupConfig?
+    public var unsupportedNodes: [UnsupportedNode]?
+    public var config: FlowGateConfig
+
+    enum CodingKeys: String, CodingKey {
+        case subscription
+        case importedTunnels = "imported_tunnels"
+        case group
+        case unsupportedNodes = "unsupported_nodes"
+        case config
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.subscription = try c.decode(SubscriptionConfig.self, forKey: .subscription)
+        self.importedTunnels = try c.decodeIfPresent([TunnelConfig].self, forKey: .importedTunnels) ?? []
+        self.group = try c.decodeIfPresent(TunnelGroupConfig.self, forKey: .group)
+        self.unsupportedNodes = try c.decodeIfPresent([UnsupportedNode].self, forKey: .unsupportedNodes)
+        self.config = try c.decode(FlowGateConfig.self, forKey: .config)
+    }
+}
+
+public struct LocalProxyCandidate: Codable, Equatable, Sendable, Identifiable {
+    public var address: String
+    public var port: Int
+    public var protocolName: String
+    public var mixed: Bool
+    public var latencyMS: Int64
+    public var label: String
+
+    public var id: String { "\(address)-\(protocolName)" }
+
+    enum CodingKeys: String, CodingKey {
+        case address
+        case port
+        case protocolName = "protocol"
+        case mixed
+        case latencyMS = "latency_ms"
+        case label
+    }
+
+    public init(address: String, port: Int, protocolName: String, mixed: Bool = false, latencyMS: Int64 = 0, label: String) {
+        self.address = address
+        self.port = port
+        self.protocolName = protocolName
+        self.mixed = mixed
+        self.latencyMS = latencyMS
+        self.label = label
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.address = try c.decode(String.self, forKey: .address)
+        self.port = try c.decode(Int.self, forKey: .port)
+        self.protocolName = try c.decode(String.self, forKey: .protocolName)
+        self.mixed = try c.decodeIfPresent(Bool.self, forKey: .mixed) ?? false
+        self.latencyMS = try c.decodeIfPresent(Int64.self, forKey: .latencyMS) ?? 0
+        self.label = try c.decodeIfPresent(String.self, forKey: .label) ?? address
     }
 }
 
@@ -529,11 +764,17 @@ public struct TunnelConfig: Codable, Equatable, Sendable, Identifiable {
     public var address: String?
     public var username: String?
     public var password: String?
+    public var cipher: String?
+    public var uuid: String?
+    public var alterID: Int?
+    public var flow: String?
     public var tls: TLSConfig?
+    public var transport: TransportConfig?
     public var udpEnabled: Bool
     public var quicFastReject: Bool
     public var chain: [String]?
     public var dialTimeoutMS: Int
+    public var subscriptionID: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -542,11 +783,17 @@ public struct TunnelConfig: Codable, Equatable, Sendable, Identifiable {
         case address
         case username
         case password
+        case cipher
+        case uuid
+        case alterID = "alter_id"
+        case flow
         case tls
+        case transport
         case udpEnabled = "udp_enabled"
         case quicFastReject = "quic_fast_reject"
         case chain
         case dialTimeoutMS = "dial_timeout_ms"
+        case subscriptionID = "subscription_id"
     }
 
     public init(
@@ -556,11 +803,17 @@ public struct TunnelConfig: Codable, Equatable, Sendable, Identifiable {
         address: String? = nil,
         username: String? = nil,
         password: String? = nil,
+        cipher: String? = nil,
+        uuid: String? = nil,
+        alterID: Int? = nil,
+        flow: String? = nil,
         tls: TLSConfig? = nil,
+        transport: TransportConfig? = nil,
         udpEnabled: Bool = false,
         quicFastReject: Bool = true,
         chain: [String]? = nil,
-        dialTimeoutMS: Int = 5000
+        dialTimeoutMS: Int = 5000,
+        subscriptionID: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -568,11 +821,17 @@ public struct TunnelConfig: Codable, Equatable, Sendable, Identifiable {
         self.address = address
         self.username = username
         self.password = password
+        self.cipher = cipher
+        self.uuid = uuid
+        self.alterID = alterID
+        self.flow = flow
         self.tls = tls
+        self.transport = transport
         self.udpEnabled = udpEnabled
         self.quicFastReject = quicFastReject
         self.chain = chain
         self.dialTimeoutMS = dialTimeoutMS
+        self.subscriptionID = subscriptionID
     }
 
     public init(from decoder: Decoder) throws {
@@ -583,11 +842,17 @@ public struct TunnelConfig: Codable, Equatable, Sendable, Identifiable {
         self.address = try c.decodeIfPresent(String.self, forKey: .address)
         self.username = try c.decodeIfPresent(String.self, forKey: .username)
         self.password = try c.decodeIfPresent(String.self, forKey: .password)
+        self.cipher = try c.decodeIfPresent(String.self, forKey: .cipher)
+        self.uuid = try c.decodeIfPresent(String.self, forKey: .uuid)
+        self.alterID = try c.decodeIfPresent(Int.self, forKey: .alterID)
+        self.flow = try c.decodeIfPresent(String.self, forKey: .flow)
         self.tls = try c.decodeIfPresent(TLSConfig.self, forKey: .tls)
+        self.transport = try c.decodeIfPresent(TransportConfig.self, forKey: .transport)
         self.udpEnabled = try c.decodeIfPresent(Bool.self, forKey: .udpEnabled) ?? false
         self.quicFastReject = try c.decodeIfPresent(Bool.self, forKey: .quicFastReject) ?? true
         self.chain = try c.decodeIfPresent([String].self, forKey: .chain)
         self.dialTimeoutMS = try c.decodeIfPresent(Int.self, forKey: .dialTimeoutMS) ?? 5000
+        self.subscriptionID = try c.decodeIfPresent(String.self, forKey: .subscriptionID)
     }
 }
 
@@ -1265,6 +1530,30 @@ public enum FlowGateFormat {
 
     public static func rate(_ bytesPerSec: UInt64) -> String {
         "\(bytes(bytesPerSec))/s"
+    }
+
+    public static func expireDate(_ unixTimestamp: Int64) -> String {
+        guard unixTimestamp > 0 else { return "长期有效" }
+        let date = Date(timeIntervalSince1970: TimeInterval(unixTimestamp))
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_CN")
+        fmt.dateFormat = "yyyy-MM-dd"
+        let days = Int(ceil(date.timeIntervalSinceNow / 86400.0))
+        if days < 0 {
+            return "\(fmt.string(from: date))（已过期）"
+        }
+        return "\(fmt.string(from: date))（剩 \(days) 天）"
+    }
+
+    public static func relativeUpdatedAt(_ isoString: String?) -> String {
+        guard let isoString, !isoString.isEmpty, let date = FlowGateJSON.parseRFC3339Date(isoString) else {
+            return "未刷新"
+        }
+        let delta = max(0, Int(Date().timeIntervalSince(date)))
+        if delta < 60 { return "刚刚更新" }
+        if delta < 3600 { return "\(delta / 60) 分钟前更新" }
+        if delta < 86400 { return "\(delta / 3600) 小时前更新" }
+        return "\(delta / 86400) 天前更新"
     }
 }
 

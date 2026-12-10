@@ -29,6 +29,8 @@ struct MainSplitView: View {
                     switch viewModel.selectedSection {
                     case .overview:
                         OverviewView(viewModel: viewModel)
+                    case .subscriptions:
+                        SubscriptionsView(viewModel: viewModel)
                     case .policies:
                         PoliciesView(viewModel: viewModel)
                     case .tunnels:

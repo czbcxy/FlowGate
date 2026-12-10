@@ -305,6 +305,160 @@ final class CrossLanguageRPCIntegrationTests: XCTestCase {
         XCTAssertLessThan(elapsed, 2.5, "stopLocalDaemon took too long (\(elapsed)s) with active relay connection")
     }
 
+    func testSubscriptionImportRefreshProbeAndDiagnoseAllOverRPC() async throws {
+        let binaryURL = try buildFlowgatedBinary()
+        let client = try await daemonManager.startLocalDaemon(
+            binaryURL: binaryURL,
+            configPath: nil,
+            socketPath: socketPath,
+            listenAddr: "127.0.0.1:0",
+            startupTimeout: 10.0
+        )
+
+        // 1. Start a local HTTP mock subscription server serving YAML + subscription-userinfo headers.
+        let yamlV1 = """
+        proxies:
+          - name: "香港 SS 01"
+            type: ss
+            server: 127.0.0.1
+            port: 19388
+            cipher: aes-256-gcm
+            password: "swift-ss-password"
+            udp: true
+          - name: "新加坡 Trojan WS"
+            type: trojan
+            server: 127.0.0.1
+            port: 19443
+            password: "swift-trojan-password"
+            sni: sg.example.com
+            network: ws
+            ws-opts:
+              path: /trojan
+          - name: "日本 VLESS TLS"
+            type: vless
+            server: 127.0.0.1
+            port: 19444
+            uuid: 12345678-9abc-def0-1234-56789abcdef0
+            tls: true
+            servername: jp.example.com
+          - name: "美国 VMess AEAD"
+            type: vmess
+            server: 127.0.0.1
+            port: 19445
+            uuid: a1b2c3d4-e5f6-4789-abcd-ef0123456789
+            cipher: chacha20-poly1305
+          - name: "极速 Hysteria2"
+            type: hysteria2
+            server: hy.example.com
+            port: 443
+            password: "hy"
+        """
+
+        let yamlV2 = """
+        proxies:
+          - name: "香港 SS 01 (Refreshed)"
+            type: ss
+            server: 127.0.0.1
+            port: 19388
+            cipher: chacha20-poly1305
+            password: "swift-ss-password"
+          - name: "日本 VLESS TLS (Refreshed)"
+            type: vless
+            server: 127.0.0.1
+            port: 19444
+            uuid: 12345678-9abc-def0-1234-56789abcdef0
+            tls: true
+        """
+
+        let mockHTTP = try LocalHTTPSubscriptionServer(
+            responses: [
+                (
+                    headers: [
+                        "Content-Type": "text/yaml; charset=utf-8",
+                        "Content-Disposition": "attachment; filename=\"SwiftMockSub.yaml\"",
+                        "Subscription-Userinfo": "upload=6549825126; download=42949672960; total=322122547200; expire=1798761600",
+                        "Profile-Update-Interval": "24",
+                    ],
+                    body: yamlV1
+                ),
+                (
+                    headers: [
+                        "Content-Type": "text/yaml; charset=utf-8",
+                        "Content-Disposition": "attachment; filename=\"SwiftMockSub.yaml\"",
+                        "Subscription-Userinfo": "upload=10000000000; download=50000000000; total=322122547200; expire=1798761600",
+                        "Profile-Update-Interval": "12",
+                    ],
+                    body: yamlV2
+                ),
+            ]
+        )
+        defer { mockHTTP.stop() }
+
+        // 2. Import remote YAML subscription via Swift -> flowgated RPC.
+        let imported = try await client.importSubscription(
+            url: "http://127.0.0.1:\(mockHTTP.port)/sub.yaml",
+            strategy: .lowestRTT,
+            setAsDefault: true
+        )
+        XCTAssertEqual(imported.subscription.name, "SwiftMockSub")
+        XCTAssertEqual(imported.subscription.usedBytes, 6_549_825_126 + 42_949_672_960)
+        XCTAssertEqual(imported.subscription.totalBytes, 322_122_547_200)
+        XCTAssertEqual(imported.subscription.expireUnix, 1_798_761_600)
+        XCTAssertEqual(imported.subscription.supportedCount, 4)
+        XCTAssertEqual(imported.subscription.unsupportedCount, 1)
+        XCTAssertEqual(imported.importedTunnels.map(\.type), [.shadowsocks, .trojan, .vless, .vmess])
+        XCTAssertEqual(imported.group?.name, "订阅优选 (SwiftMockSub)")
+        XCTAssertEqual(imported.group?.strategy, .lowestRTT)
+        XCTAssertEqual(imported.group?.members.count, 4)
+        XCTAssertEqual(imported.config.defaultTarget, imported.group?.id)
+
+        // 3. Refresh subscription and verify updated quota & nodes.
+        let refreshed = try await client.refreshSubscription(id: imported.subscription.id)
+        XCTAssertEqual(refreshed.subscription.usedBytes, 60_000_000_000)
+        XCTAssertEqual(refreshed.subscription.supportedCount, 2)
+        XCTAssertEqual(refreshed.group?.members.count, 2)
+
+        // 4. Import a Base64 URI list directly via rawText.
+        let ssUser = Data("aes-128-gcm:raw-pass".utf8).base64EncodedString()
+            .replacingOccurrences(of: "=", with: "")
+        let rawList = "ss://\(ssUser)@127.0.0.1:19999#Raw%20SS\ntuic://12345678-9abc-def0-1234-56789abcdef0:p@tuic.example.com:443#Raw%20TUIC"
+        let b64Payload = Data(rawList.utf8).base64EncodedString()
+        let rawImported = try await client.importSubscription(
+            rawText: b64Payload,
+            name: "Base64 节点",
+            strategy: .failover,
+            setAsDefault: false
+        )
+        XCTAssertEqual(rawImported.subscription.supportedCount, 1)
+        XCTAssertEqual(rawImported.subscription.unsupportedCount, 1)
+        XCTAssertEqual(rawImported.importedTunnels.first?.type, .shadowsocks)
+
+        // 5. Probe a local mock SOCKS5 server via probe_local_proxies RPC.
+        let mockSocks = try LocalMockSOCKS5Server()
+        defer { mockSocks.stop() }
+        let candidates = try await client.probeLocalProxies(ports: [Int(mockSocks.port)])
+        XCTAssertEqual(candidates.count, 1)
+        XCTAssertEqual(candidates.first?.port, Int(mockSocks.port))
+        XCTAssertEqual(candidates.first?.protocolName, "socks5")
+
+        // 6. Batch diagnose via diagnose_all RPC.
+        let server = try LocalTCPHoldServer()
+        self.holdServer = server
+        let reports = try await client.diagnoseAll(
+            tunnelIDs: ["DIRECT", refreshed.importedTunnels[0].id],
+            probeTarget: "127.0.0.1:\(server.port)",
+            timeoutMS: 2000
+        )
+        XCTAssertEqual(reports.count, 2)
+        XCTAssertTrue(reports[0].healthy)
+        XCTAssertFalse(reports[1].healthy)
+
+        // 7. Delete remote subscription and verify clean removal & defaultTarget fallback.
+        let afterDelete = try await client.deleteSubscription(id: imported.subscription.id)
+        XCTAssertEqual(afterDelete.defaultTarget, "DIRECT")
+        XCTAssertFalse((afterDelete.subscriptions ?? []).contains(where: { $0.id == imported.subscription.id }))
+    }
+
     // MARK: - POSIX Local Test Helpers
 
     private static func allocateUnusedLocalPort() throws -> UInt16 {
@@ -471,5 +625,174 @@ private final class LocalTCPHoldServer: @unchecked Sendable {
             Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
         }
+    }
+}
+
+/// Minimal POSIX IPv4 HTTP server serving queued subscription responses with custom headers.
+private final class LocalHTTPSubscriptionServer: @unchecked Sendable {
+    private let listenFD: Int32
+    let port: UInt16
+    private let lock = NSLock()
+    private var stopped = false
+    private let responses: [(headers: [String: String], body: String)]
+    private var nextIdx = 0
+
+    init(responses: [(headers: [String: String], body: String)]) throws {
+        self.responses = responses
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+
+        var reuse: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRC == 0, Darwin.listen(fd, 8) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len)
+            }
+        }
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: addr.sin_port)
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.acceptLoop()
+        }
+    }
+
+    private func acceptLoop() {
+        while true {
+            let cfd = Darwin.accept(listenFD, nil, nil)
+            if cfd < 0 { break }
+            lock.lock()
+            if stopped {
+                lock.unlock()
+                Darwin.close(cfd)
+                break
+            }
+            let idx = min(nextIdx, max(0, responses.count - 1))
+            nextIdx += 1
+            let item = responses[idx]
+            lock.unlock()
+
+            DispatchQueue.global(qos: .utility).async {
+                defer { Darwin.close(cfd) }
+                var reqBuf = [UInt8](repeating: 0, count: 2048)
+                _ = Darwin.recv(cfd, &reqBuf, reqBuf.count, 0)
+
+                let bodyData = Data(item.body.utf8)
+                var headerText = "HTTP/1.1 200 OK\r\n"
+                for (k, v) in item.headers {
+                    headerText += "\(k): \(v)\r\n"
+                }
+                headerText += "Content-Length: \(bodyData.count)\r\nConnection: close\r\n\r\n"
+                var wire = Data(headerText.utf8)
+                wire.append(bodyData)
+                _ = wire.withUnsafeBytes { ptr in
+                    Darwin.send(cfd, ptr.baseAddress, ptr.count, 0)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
+        stopped = true
+        lock.unlock()
+        Darwin.shutdown(listenFD, SHUT_RDWR)
+        Darwin.close(listenFD)
+    }
+}
+
+/// Minimal POSIX IPv4 SOCKS5 greeting responder for testing `probe_local_proxies`.
+private final class LocalMockSOCKS5Server: @unchecked Sendable {
+    private let listenFD: Int32
+    let port: UInt16
+    private let lock = NSLock()
+    private var stopped = false
+
+    init() throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        var reuse: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard rc == 0, Darwin.listen(fd, 8) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len)
+            }
+        }
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: addr.sin_port)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.acceptLoop()
+        }
+    }
+
+    private func acceptLoop() {
+        while true {
+            let cfd = Darwin.accept(listenFD, nil, nil)
+            if cfd < 0 { break }
+            lock.lock()
+            let isStopped = stopped
+            lock.unlock()
+            if isStopped {
+                Darwin.close(cfd)
+                break
+            }
+            DispatchQueue.global(qos: .utility).async {
+                defer { Darwin.close(cfd) }
+                var buf = [UInt8](repeating: 0, count: 16)
+                let n = Darwin.recv(cfd, &buf, buf.count, 0)
+                if n >= 2 && buf[0] == 0x05 {
+                    let reply: [UInt8] = [0x05, 0x00]
+                    _ = Darwin.send(cfd, reply, reply.count, 0)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
+        stopped = true
+        lock.unlock()
+        Darwin.shutdown(listenFD, SHUT_RDWR)
+        Darwin.close(listenFD)
     }
 }

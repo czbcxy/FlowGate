@@ -4,18 +4,21 @@
 
 ---
 
-## 为什么选择 FlowGate（五大原创体验升级）
+## 为什么选择 FlowGate（六大原创体验升级）
 
-1. **祖先进程树匹配（Ancestor Process Tree）**：
+1. **订阅链接一键导入与主流协议洁净室直连**：
+   粘贴远程订阅链接或节点分享文本即可自动识别 **Base64 URI 列表**与 **YAML 配置文件（`proxies:`）**，自动解析 `subscription-userinfo` 流量统计与到期时间，以原生卡片呈现已用/总流量进度条、到期倒计时与节点总数，自动生成 `订阅优选 (<订阅名>)` 最低延迟通道组；同时提供「从本地代理端口导入」一键探测本机常见代理端口（`7890`/`7897`/`1080`/`10808` 等）并快速接入。
+   核心洁净室原生支持 **Shadowsocks（AEAD：`aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305`，TCP + UDP）**、**Trojan（TLS 1.3 + WebSocket + UDP）**、**VLESS（UUID 二进制头 + TLS / WebSocket）** 与 **VMess（AEAD `aes-128-gcm` / `chacha20-poly1305` + TLS / WebSocket）**，全部经由物理网卡 `SocketBinder` 防环路直连；遇到暂未内置的协议（如 `hysteria2`/`tuic`）会清晰标注原因而非崩溃或静默丢弃。
+2. **祖先进程树匹配（Ancestor Process Tree）**：
    在 macOS 上通过内核 `libproc` 实时回溯 `pbi_ppid` 祖先链。只需选中 `iTerm.app`、`Terminal.app`、`Cursor.app` 或浏览器，勾选「同时匹配子进程（祖先树）」，即可自动覆盖终端派生的 `git`、`ssh`、`go`、`npm`、`python` 以及 Electron/Chromium 渲染进程，告别逐个手填子进程名的繁琐操作。
-2. **「为什么走这条线」全链路决策解释（Explain）**：
+3. **「为什么走这条线」全链路决策解释（Explain）**：
    每一条活跃或历史连接、以及「连通性诊断 → 规则命中沙盒」都内置逐条策略评估轨迹（从策略 `#1` 到命中策略或兜底出口，完整呈现跳过原因、命中维度与 Fake-IP / TLS SNI / QUIC SNI / HTTP Host 域名来源）。
-3. **四级通道健康体检（DiagnoseTunnel）**：
+4. **四级通道健康体检（DiagnoseTunnel）**：
    内置 `DNS 解析 → TCP 握手 → TLS/代理认证 → 出口连通` 四级流水线体检，实时标注每阶段耗时与精确失败点，支持单通道一键体检与全通道并发批量测速。
-4. **6 套原生一键场景策略模板**：
+5. **6 套原生一键场景策略模板**：
    开箱即用覆盖日常高频需求——**AI 工具分流**、**开发终端与 Git 走指定通道**、**指定 App 强制走公司通道**、**某 App 彻底拦截断网**、**内网与本地直连优先**、**仅浏览器走代理**，一键下发并热生效。
-5. **现代单窗口 SwiftUI + 实时菜单栏**：
-   采用原生 `NavigationSplitView` 五页导航（概览 / 流向策略 / 出口通道 / 连通性诊断 / 设置）+ 底部可展开 1Hz 实时流向时间线 + 实时刷新挡位与上下行速率的 `MenuBarExtra`，支持运行中 App 图标拾取、访达拖入 `.app` 建规、多跳串联链拖拽排序与通道组（Failover / Lowest-RTT / eTLD+1 一致性哈希）。
+6. **现代单窗口 SwiftUI + 实时菜单栏**：
+   采用原生 `NavigationSplitView` 六页导航（概览 / 订阅 / 流向策略 / 出口通道 / 连通性诊断 / 设置）+ 底部可展开 1Hz 实时流向时间线 + 实时刷新挡位与上下行速率的 `MenuBarExtra`，支持运行中 App 图标拾取、访达拖入 `.app` 建规、多跳串联链拖拽排序与通道组（Failover / Lowest-RTT / eTLD+1 一致性哈希）。
 
 ---
 
@@ -28,7 +31,7 @@ FlowGate 在统一核心引擎 `flowgated` 内提供两种可热切换的流量�
 | **一挡：本地混合网关** | `local_gateway` | **零密码 / 普通用户态** | 在本地（默认 `127.0.0.1:7890`）提供 HTTP CONNECT + SOCKS5 混合监听，并可选一键接管 macOS 系统 HTTP/HTTPS/SOCKS 代理（退出或停机时自动原子恢复原配置）。 | 日常轻量分流、无需安装系统级守护进程。 |
 | **二挡：TUN 全局接管** | `utun_tun` | 首次安装输一次管理员密码 | 通过 macOS `utun` 虚拟网卡 + gVisor 用户态 TCP/IP 协议栈透明接管 TCP/UDP 流量，结合 RFC 2544 Fake-IP（`198.18.0.0/15`）、只读 SNI/HTTP Host 嗅探、物理网卡 `IP_BOUND_IF` 绑定与自身 PID 熔断防环路。 | 透明覆盖不读取系统代理的终端 CLI、IDE、SSH 与 UDP 应用。 |
 
-核心与界面通过本地 Unix Domain Socket NDJSON RPC 通信，支持状态查询、热重载配置、模板应用、规则沙盒 `Explain`、四级通道体检 `DiagnoseTunnel`、1Hz 流量推送 `stream_traffic` 及单连接/全量断开控制。
+核心与界面通过本地 Unix Domain Socket NDJSON RPC 通信，支持状态查询、热重载配置、模板应用、订阅导入/刷新/删除、本地代理端口探测、规则沙盒 `Explain`、四级通道体检 `DiagnoseTunnel` / 批量并发测速 `diagnose_all`、1Hz 流量推送 `stream_traffic` 及单连接/全量断开控制。
 
 ---
 
@@ -47,13 +50,15 @@ FlowGate 在统一核心引擎 `flowgated` 内提供两种可热切换的流量�
 
 ```text
 flowgate/
-├── core/                         # Go 双挡核心引擎 (flowgated) 与 8 个自动化测试包
+├── .github/workflows/
+│   └── release.yml               # v* Tag 自动测试、打包 ZIP/DMG 与发布 GitHub Release
+├── core/                         # Go 双挡核心引擎 (flowgated) 与 9 个自动化测试包
 │   ├── cmd/flowgated/            # 守护进程入口
-│   └── internal/                 # config / policy / dialer / dns / platform / engine / rpc / compliance
+│   └── internal/                 # config / policy / dialer / subscription / dns / platform / engine / rpc / compliance
 ├── macos/                        # SwiftPM 原生 macOS 工程 (Swift 6 / macOS 14.0+)
 │   ├── Package.swift
 │   ├── FlowGateCore/             # Unix Socket RPC 客户端、App 扫描器、系统代理恢复、Helper 管理、棱镜图标绘制
-│   ├── FlowGateApp/              # SwiftUI 单窗口 5 页主界面、1Hz 实时流向时间线、实时 MenuBarExtra
+│   ├── FlowGateApp/              # SwiftUI 单窗口 6 页主界面（含订阅卡片与测速）、1Hz 实时流向时间线、实时 MenuBarExtra
 │   ├── FlowGateTests/            # 跨语言 Go flowgated 真实 RPC 集成测试与单测
 │   └── Resources/AppIcon.icns    # 原创几何分流棱镜应用图标
 ├── scripts/
@@ -76,7 +81,7 @@ flowgate/
 ### 运行自动化测试
 
 ```bash
-# 1. 运行 Go 核心 8 个测试包（含竞态检测与开源许可合规审计）
+# 1. 运行 Go 核心 9 个测试包（含竞态检测、多协议加密环回与开源许可合规审计）
 cd core && go test -race -count=1 ./... && go vet ./...
 
 # 2. 运行 Swift 核心单测与跨语言 Go flowgated 真实 Unix Socket 集成测试
@@ -96,12 +101,18 @@ swift test --package-path macos
 4. 组装 `dist/FlowGate.app`（内含 `FlowGate`、`flowgated`、`AppIcon.icns` 与 `Info.plist`）；
 5. 执行 `plutil -lint` 与 `codesign --verify --deep --strict` 校验。
 
+### GitHub Actions 自动 Release
+
+推送 `v*` 标签（例如 `git tag v0.2.0 && git push origin v0.2.0`）或在 Actions 页面手动触发 `Release macOS App` 工作流（`.github/workflows/release.yml`），将在 `macos-15` Runner 上自动执行全量 Go/Swift 测试、打包 `FlowGate-macOS-arm64.zip`、`FlowGate-macOS-arm64.dmg` 与 `SHA256SUMS.txt`，并自动发布 GitHub Release。
+
 ---
 
 ## 洁净室与开源许可声明
 
-FlowGate 为 100% 洁净室原创实现，不含任何 GPL/AGPL 依赖。Go 核心直接依赖均经过自动化合规测试（`core/internal/compliance`）校验，仅使用 OSI 宽松许可库：
+FlowGate 为 100% 洁净室原创实现，不含任何 GPL/AGPL 依赖。Go 核心所有直接与间接依赖均经过自动化合规测试（`core/internal/compliance`）校验，仅使用 OSI 宽松许可库（完整版权声明参见 `THIRD_PARTY_NOTICES.md`）：
 
 - `gvisor.dev/gvisor`（Apache-2.0）
 - `github.com/miekg/dns`（BSD-3-Clause）
-- `golang.org/x/net`、`golang.org/x/sync`、`golang.org/x/sys`（BSD-3-Clause）
+- `github.com/gorilla/websocket`（BSD-2-Clause）
+- `golang.org/x/crypto`、`golang.org/x/net`、`golang.org/x/sync`、`golang.org/x/sys`（BSD-3-Clause）
+- `gopkg.in/yaml.v3`（MIT / Apache-2.0）

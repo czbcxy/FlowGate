@@ -169,6 +169,9 @@ func (g *GroupDialer) ProbeOnce(ctx context.Context) {
 	g.mu.RUnlock()
 
 	for _, m := range snapshot {
+		if ctx.Err() != nil {
+			return
+		}
 		pctx, cancel := context.WithTimeout(ctx, defaultProbeTo)
 		start := time.Now()
 		conn, err := m.dialer.DialTCP(pctx, addr)
@@ -461,7 +464,40 @@ func NewRegistry(cfg *config.Config, binder platform.SocketBinder) (*Registry, e
 			d := NewHTTPConnectDialer(t.ID, t.Address, t.Username, t.Password, tlsCfg, t.QUICFastReject, timeout, direct)
 			r.dialers[t.ID] = d
 			hopMap[t.ID] = d
+		case config.TunnelTypeShadowsocks:
+			d, err := NewShadowsocksDialer(t.ID, t.Address, t.Cipher, t.Password, t.UDPEnabled, t.QUICFastReject, timeout, direct)
+			if err != nil {
+				r.Close()
+				return nil, fmt.Errorf("registry: tunnel %q: %w", t.ID, err)
+			}
+			r.dialers[t.ID] = d
+			hopMap[t.ID] = d
+		case config.TunnelTypeTrojan:
+			d, err := NewTrojanDialer(t.ID, t.Address, t.Password, t.TLS, t.Transport, t.UDPEnabled, t.QUICFastReject, timeout, direct)
+			if err != nil {
+				r.Close()
+				return nil, fmt.Errorf("registry: tunnel %q: %w", t.ID, err)
+			}
+			r.dialers[t.ID] = d
+			hopMap[t.ID] = d
+		case config.TunnelTypeVLESS:
+			d, err := NewVLESSDialer(t.ID, t.Address, t.UUID, t.TLS, t.Transport, t.UDPEnabled, t.QUICFastReject, timeout, direct)
+			if err != nil {
+				r.Close()
+				return nil, fmt.Errorf("registry: tunnel %q: %w", t.ID, err)
+			}
+			r.dialers[t.ID] = d
+			hopMap[t.ID] = d
+		case config.TunnelTypeVMess:
+			d, err := NewVMessDialer(t.ID, t.Address, t.UUID, t.Cipher, t.TLS, t.Transport, t.QUICFastReject, timeout, direct)
+			if err != nil {
+				r.Close()
+				return nil, fmt.Errorf("registry: tunnel %q: %w", t.ID, err)
+			}
+			r.dialers[t.ID] = d
+			hopMap[t.ID] = d
 		default:
+			r.Close()
 			return nil, fmt.Errorf("registry: unknown tunnel type %q for %q", t.Type, t.ID)
 		}
 	}

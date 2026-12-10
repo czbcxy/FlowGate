@@ -3,6 +3,8 @@ package rpc
 import (
 	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -13,6 +15,7 @@ import (
 	"flowgate.local/core/internal/dialer"
 	"flowgate.local/core/internal/engine"
 	"flowgate.local/core/internal/policy"
+	"flowgate.local/core/internal/subscription"
 )
 
 func TestUnixSocketRPCControlPlaneLifecycle(t *testing.T) {
@@ -301,5 +304,199 @@ func TestRPCShutdownWithActiveFlowAndStalledClientWriteTimeout(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("DEADLOCK: srv.Close() + eng.Close() hung >2s with active flow and stalled RPC client")
+	}
+}
+
+func TestRPCSubscriptionImportRefreshDeleteProbeAndDiagnoseAll(t *testing.T) {
+	// Start a real local mock SOCKS5 server so probe_local_proxies detects it.
+	mockSocksLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock socks5: %v", err)
+	}
+	defer mockSocksLn.Close()
+	go func() {
+		for {
+			c, err := mockSocksLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 16)
+				if n, err := conn.Read(buf); err == nil && n >= 2 && buf[0] == 0x05 {
+					_, _ = conn.Write([]byte{0x05, 0x00})
+				}
+			}(c)
+		}
+	}()
+	mockSocksPort := mockSocksLn.Addr().(*net.TCPAddr).Port
+
+	// Serve a dynamic YAML subscription over local HTTP.
+	var refreshCount atomic.Int32
+	subServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := refreshCount.Add(1)
+		w.Header().Set("Content-Disposition", `attachment; filename="FastCloud.yaml"`)
+		w.Header().Set("Profile-Update-Interval", "24")
+		if n == 1 {
+			w.Header().Set("Subscription-Userinfo", "upload=6549825126; download=42949672960; total=322122547200; expire=1798761600")
+			_, _ = w.Write([]byte(`
+proxies:
+  - name: "香港 SS 01"
+    type: ss
+    server: 127.0.0.1
+    port: 18388
+    cipher: aes-256-gcm
+    password: "secret"
+  - name: "新加坡 Trojan"
+    type: trojan
+    server: 127.0.0.1
+    port: 18443
+    password: "tr-secret"
+    sni: sg.example.com
+  - name: "日本 VLESS"
+    type: vless
+    server: 127.0.0.1
+    port: 18444
+    uuid: 12345678-9abc-def0-1234-56789abcdef0
+    tls: true
+  - name: "极速 Hysteria2"
+    type: hysteria2
+    server: hy.example.com
+    port: 443
+    password: "hy"
+`))
+			return
+		}
+		// Second fetch (refresh): updated usage & 2 nodes.
+		w.Header().Set("Subscription-Userinfo", "upload=10000000000; download=50000000000; total=322122547200; expire=1798761600")
+		_, _ = w.Write([]byte(`
+proxies:
+  - name: "香港 SS 01 (Refreshed)"
+    type: ss
+    server: 127.0.0.1
+    port: 18388
+    cipher: chacha20-poly1305
+    password: "secret"
+  - name: "美国 VMess"
+    type: vmess
+    server: 127.0.0.1
+    port: 18445
+    uuid: a1b2c3d4-e5f6-4789-abcd-ef0123456789
+    cipher: aes-128-gcm
+`))
+	}))
+	defer subServer.Close()
+
+	sockDir, err := os.MkdirTemp("/tmp", "fg-sub-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "fg.sock")
+
+	cfg := config.DefaultConfig()
+	cfg.Engine.LocalGateway.ListenAddr = "127.0.0.1:0"
+	cfg.Engine.RPC.SocketPath = sockPath
+	cfg.ApplyDefaults()
+
+	eng, err := engine.New(cfg)
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	if err := eng.Start(); err != nil {
+		t.Fatalf("engine.Start: %v", err)
+	}
+	defer eng.Close()
+
+	srv, err := NewServer(eng, sockPath, "0660", nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Close()
+
+	client, err := Dial(sockPath)
+	if err != nil {
+		t.Fatalf("rpc.Dial: %v", err)
+	}
+	defer client.Close()
+
+	// 1. import_subscription
+	var importRes engine.SubscriptionImportResult
+	if err := client.Call("import_subscription", map[string]any{
+		"url":            subServer.URL,
+		"set_as_default": true,
+	}, &importRes); err != nil {
+		t.Fatalf("Call(import_subscription): %v", err)
+	}
+	if importRes.Subscription.Name != "FastCloud" {
+		t.Fatalf("expected name FastCloud, got %q", importRes.Subscription.Name)
+	}
+	if importRes.Subscription.UsedBytes != 6549825126+42949672960 || importRes.Subscription.TotalBytes != 322122547200 {
+		t.Fatalf("unexpected traffic stats: %+v", importRes.Subscription)
+	}
+	if importRes.Subscription.SupportedCount != 3 || importRes.Subscription.UnsupportedCount != 1 {
+		t.Fatalf("unexpected counts: %+v", importRes.Subscription)
+	}
+	if importRes.Group == nil || importRes.Group.Name != "订阅优选 (FastCloud)" || len(importRes.Group.Members) != 3 {
+		t.Fatalf("unexpected generated group: %+v", importRes.Group)
+	}
+	if importRes.Config.DefaultTarget != importRes.Group.ID {
+		t.Fatalf("expected default_target=%q, got %q", importRes.Group.ID, importRes.Config.DefaultTarget)
+	}
+
+	// 2. refresh_subscription
+	var refreshRes engine.SubscriptionImportResult
+	if err := client.Call("refresh_subscription", map[string]string{
+		"id": importRes.Subscription.ID,
+	}, &refreshRes); err != nil {
+		t.Fatalf("Call(refresh_subscription): %v", err)
+	}
+	if refreshRes.Subscription.SupportedCount != 2 || refreshRes.Subscription.UsedBytes != 60000000000 {
+		t.Fatalf("unexpected refreshed subscription: %+v", refreshRes.Subscription)
+	}
+	if refreshRes.Group == nil || len(refreshRes.Group.Members) != 2 {
+		t.Fatalf("unexpected refreshed group: %+v", refreshRes.Group)
+	}
+
+	// 3. diagnose_all
+	var reports []engine.DiagnosticReport
+	if err := client.Call("diagnose_all", map[string]any{
+		"tunnel_ids":   []string{"DIRECT", refreshRes.ImportedTunnels[0].ID},
+		"probe_target": mockSocksLn.Addr().String(),
+		"timeout_ms":   1500,
+	}, &reports); err != nil {
+		t.Fatalf("Call(diagnose_all): %v", err)
+	}
+	if len(reports) != 2 || !reports[0].Healthy || reports[1].Healthy {
+		t.Fatalf("unexpected diagnose_all reports: %+v", reports)
+	}
+
+	// 4. probe_local_proxies
+	var candidates []subscription.LocalProxyCandidate
+	if err := client.Call("probe_local_proxies", map[string]any{
+		"ports": []int{mockSocksPort},
+	}, &candidates); err != nil {
+		t.Fatalf("Call(probe_local_proxies): %v", err)
+	}
+	if len(candidates) != 1 || candidates[0].Port != mockSocksPort || candidates[0].Protocol != "socks5" {
+		t.Fatalf("unexpected probe_local_proxies candidates: %+v", candidates)
+	}
+
+	// 5. delete_subscription
+	var afterDel config.Config
+	if err := client.Call("delete_subscription", map[string]string{
+		"id": importRes.Subscription.ID,
+	}, &afterDel); err != nil {
+		t.Fatalf("Call(delete_subscription): %v", err)
+	}
+	if len(afterDel.Subscriptions) != 0 || len(afterDel.Tunnels) != 0 || len(afterDel.TunnelGroups) != 0 {
+		t.Fatalf("expected clean deletion, got subs=%d tunnels=%d groups=%d",
+			len(afterDel.Subscriptions), len(afterDel.Tunnels), len(afterDel.TunnelGroups))
+	}
+	if afterDel.DefaultTarget != config.TargetDirect {
+		t.Fatalf("expected default_target reset to DIRECT after deletion, got %q", afterDel.DefaultTarget)
 	}
 }

@@ -30,6 +30,13 @@
         "type": "string"
       }
     },
+    "subscriptions": {
+      "type": "array",
+      "description": "Imported remote or text-based node subscriptions with traffic quota and expiration metadata.",
+      "items": {
+        "$ref": "#/$defs/Subscription"
+      }
+    },
     "tunnels": {
       "type": "array",
       "description": "Exit tunnels (出口通道) including single-hop proxies and arbitrary N-hop tunnel chains.",
@@ -187,7 +194,60 @@
       "properties": {
         "enabled": { "type": "boolean", "default": false },
         "server_name": { "type": "string" },
-        "insecure_skip_verify": { "type": "boolean", "default": false }
+        "insecure_skip_verify": { "type": "boolean", "default": false },
+        "alpn": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "TransportConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": { "type": "string", "enum": ["tcp", "ws"], "default": "tcp" },
+        "path": { "type": "string" },
+        "host": { "type": "string" },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "UnsupportedNode": {
+      "type": "object",
+      "required": ["name", "protocol", "unsupported_reason"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "protocol": { "type": "string" },
+        "unsupported_reason": { "type": "string" }
+      }
+    },
+    "Subscription": {
+      "type": "object",
+      "required": ["id", "name"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "url": { "type": "string" },
+        "node_prefix": { "type": "string" },
+        "group_id": { "type": "string" },
+        "upload_bytes": { "type": "integer", "minimum": 0 },
+        "download_bytes": { "type": "integer", "minimum": 0 },
+        "used_bytes": { "type": "integer", "minimum": 0 },
+        "total_bytes": { "type": "integer", "minimum": 0 },
+        "expire_unix": { "type": "integer" },
+        "update_interval_hrs": { "type": "integer", "minimum": 0 },
+        "updated_at": { "type": "string" },
+        "node_count": { "type": "integer", "minimum": 0 },
+        "supported_count": { "type": "integer", "minimum": 0 },
+        "unsupported_count": { "type": "integer", "minimum": 0 },
+        "unsupported_nodes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/UnsupportedNode" }
+        }
       }
     },
     "Tunnel": {
@@ -199,12 +259,17 @@
         "name": { "type": "string", "minLength": 1 },
         "type": {
           "type": "string",
-          "enum": ["direct", "reject", "socks5", "socks4", "socks4a", "http", "https", "chain"]
+          "enum": ["direct", "reject", "socks5", "socks4", "socks4a", "http", "https", "shadowsocks", "trojan", "vless", "vmess", "chain"]
         },
         "address": { "type": "string" },
         "username": { "type": "string" },
         "password": { "type": "string" },
+        "cipher": { "type": "string" },
+        "uuid": { "type": "string" },
+        "alter_id": { "type": "integer", "minimum": 0 },
+        "flow": { "type": "string" },
         "tls": { "$ref": "#/$defs/TLSConfig" },
+        "transport": { "$ref": "#/$defs/TransportConfig" },
         "udp_enabled": { "type": "boolean", "default": false },
         "quic_fast_reject": {
           "type": "boolean",
@@ -222,7 +287,8 @@
           "minimum": 100,
           "maximum": 60000,
           "default": 5000
-        }
+        },
+        "subscription_id": { "type": "string" }
       }
     },
     "TunnelGroup": {

@@ -34,6 +34,13 @@ struct TunnelsView: View {
                     Spacer()
                     HStack(spacing: 8) {
                         Button {
+                            viewModel.selectedSection = .subscriptions
+                        } label: {
+                            Label("订阅导入", systemImage: "tray.and.arrow.down")
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
                             editingTunnel = TunnelConfig(
                                 id: "tunnel-\(UUID().uuidString.prefix(6).lowercased())",
                                 name: "",
@@ -79,7 +86,7 @@ struct TunnelsView: View {
 
                 // Section 1: Single-hop Exit Tunnels
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("单跳出口通道（SOCKS5 / SOCKS4 / 4a / HTTP / HTTPS）")
+                    Text("单跳出口通道（Shadowsocks / Trojan / VLESS / VMess / SOCKS5 / HTTP(S)）")
                         .font(.headline)
                     if singleHopTunnels.isEmpty {
                         emptyHintCard("尚未添加单跳代理通道，点击右上角「新增通道」即可配置 SOCKS5 或 HTTP/HTTPS 出口。")
@@ -201,10 +208,13 @@ struct TunnelsView: View {
 
     private func tunnelTags(_ tunnel: TunnelConfig) -> [String] {
         var tags: [String] = []
+        if let cipher = tunnel.cipher, !cipher.isEmpty { tags.append(cipher) }
         if tunnel.username?.isEmpty == false { tags.append("已配置认证") }
-        if tunnel.tls?.enabled == true || tunnel.type == .https { tags.append("TLS") }
+        if tunnel.tls?.enabled == true || tunnel.type == .https || tunnel.type == .trojan { tags.append("TLS") }
+        if tunnel.transport?.type.lowercased() == "ws" { tags.append("WebSocket") }
         if tunnel.udpEnabled { tags.append("UDP 转发") }
         if tunnel.quicFastReject && !tunnel.udpEnabled { tags.append("QUIC 快拒回退 TCP") }
+        if tunnel.subscriptionID != nil { tags.append("订阅节点") }
         return tags
     }
 
@@ -386,25 +396,37 @@ private struct TunnelEditorSheet: View {
     @State private var address: String
     @State private var username: String
     @State private var password: String
+    @State private var cipher: String
+    @State private var uuid: String
     @State private var tlsEnabled: Bool
     @State private var tlsServerName: String
     @State private var tlsInsecure: Bool
+    @State private var wsEnabled: Bool
+    @State private var wsPath: String
+    @State private var wsHost: String
     @State private var udpEnabled: Bool
     @State private var quicFastReject: Bool
     @State private var dialTimeoutMS: Int
+    private let subscriptionID: String?
 
     init(tunnel: TunnelConfig, onSave: @escaping (TunnelConfig) -> Void, onCancel: @escaping () -> Void) {
         self.onSave = onSave
         self.onCancel = onCancel
+        self.subscriptionID = tunnel.subscriptionID
         _id = State(initialValue: tunnel.id)
         _name = State(initialValue: tunnel.name)
         _type = State(initialValue: TunnelType.singleHopCases.contains(tunnel.type) ? tunnel.type : .socks5)
         _address = State(initialValue: tunnel.address ?? "127.0.0.1:1080")
         _username = State(initialValue: tunnel.username ?? "")
         _password = State(initialValue: tunnel.password ?? "")
-        _tlsEnabled = State(initialValue: tunnel.tls?.enabled ?? (tunnel.type == .https))
+        _cipher = State(initialValue: tunnel.cipher ?? (tunnel.type == .vmess ? "aes-128-gcm" : "aes-256-gcm"))
+        _uuid = State(initialValue: tunnel.uuid ?? "")
+        _tlsEnabled = State(initialValue: tunnel.tls?.enabled ?? (tunnel.type == .https || tunnel.type == .trojan))
         _tlsServerName = State(initialValue: tunnel.tls?.serverName ?? "")
         _tlsInsecure = State(initialValue: tunnel.tls?.insecureSkipVerify ?? false)
+        _wsEnabled = State(initialValue: tunnel.transport?.type.lowercased() == "ws")
+        _wsPath = State(initialValue: tunnel.transport?.path ?? "/")
+        _wsHost = State(initialValue: tunnel.transport?.host ?? "")
         _udpEnabled = State(initialValue: tunnel.udpEnabled)
         _quicFastReject = State(initialValue: tunnel.quicFastReject)
         _dialTimeoutMS = State(initialValue: tunnel.dialTimeoutMS)
@@ -423,19 +445,50 @@ private struct TunnelEditorSheet: View {
                     }
                 }
                 TextField("服务器地址 (host:port)", text: $address)
-                TextField("用户名（可选）", text: $username)
-                SecureField("密码（可选）", text: $password)
 
-                if type == .https || type == .http {
-                    Toggle("启用 TLS 传输", isOn: $tlsEnabled)
-                    if tlsEnabled || type == .https {
+                if type == .shadowsocks {
+                    Picker("AEAD 加密方式", selection: $cipher) {
+                        Text("aes-256-gcm").tag("aes-256-gcm")
+                        Text("aes-128-gcm").tag("aes-128-gcm")
+                        Text("chacha20-poly1305").tag("chacha20-poly1305")
+                    }
+                    SecureField("密码", text: $password)
+                } else if type == .trojan {
+                    SecureField("Trojan 密码", text: $password)
+                } else if type == .vless || type == .vmess {
+                    TextField("UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)", text: $uuid)
+                    if type == .vmess {
+                        Picker("AEAD 加密方式", selection: $cipher) {
+                            Text("aes-128-gcm").tag("aes-128-gcm")
+                            Text("chacha20-poly1305").tag("chacha20-poly1305")
+                            Text("none").tag("none")
+                        }
+                    }
+                } else {
+                    TextField("用户名（可选）", text: $username)
+                    SecureField("密码（可选）", text: $password)
+                }
+
+                if type == .https || type == .http || type == .trojan || type == .vless || type == .vmess {
+                    if type != .trojan && type != .https {
+                        Toggle("启用 TLS 传输", isOn: $tlsEnabled)
+                    }
+                    if tlsEnabled || type == .https || type == .trojan {
                         TextField("TLS ServerName / SNI（可选）", text: $tlsServerName)
                         Toggle("跳过 TLS 证书校验（仅自签名测试环境）", isOn: $tlsInsecure)
                     }
                 }
 
-                if type == .socks5 {
-                    Toggle("启用 SOCKS5 UDP Associate 转发", isOn: $udpEnabled)
+                if type == .trojan || type == .vless || type == .vmess {
+                    Toggle("启用 WebSocket (WS) 传输", isOn: $wsEnabled)
+                    if wsEnabled {
+                        TextField("WS Path（例如 /ws）", text: $wsPath)
+                        TextField("WS Host（可选）", text: $wsHost)
+                    }
+                }
+
+                if type == .socks5 || type == .shadowsocks || type == .trojan || type == .vless {
+                    Toggle("启用 UDP 转发", isOn: $udpEnabled)
                 }
                 Toggle("非 UDP 通道对 UDP/443 (QUIC) 快拒以平滑回退 TCP", isOn: $quicFastReject)
                 Stepper("连接超时：\(dialTimeoutMS) ms", value: $dialTimeoutMS, in: 500...30000, step: 500)
@@ -446,13 +499,22 @@ private struct TunnelEditorSheet: View {
                 Spacer()
                 Button("取消", action: onCancel)
                 Button("保存通道") {
-                    let tlsCfg: TLSConfig? = (tlsEnabled || type == .https)
+                    let needsTLS = tlsEnabled || type == .https || type == .trojan
+                    let tlsCfg: TLSConfig? = needsTLS
                         ? TLSConfig(
                             enabled: true,
                             serverName: tlsServerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : tlsServerName.trimmingCharacters(in: .whitespacesAndNewlines),
                             insecureSkipVerify: tlsInsecure
                         )
                         : nil
+                    let trCfg: TransportConfig? = (wsEnabled && (type == .trojan || type == .vless || type == .vmess))
+                        ? TransportConfig(
+                            type: "ws",
+                            path: wsPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "/" : wsPath.trimmingCharacters(in: .whitespacesAndNewlines),
+                            host: wsHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : wsHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                        )
+                        : nil
+                    let supportsUDP = type == .socks5 || type == .shadowsocks || type == .trojan || type == .vless
                     let saved = TunnelConfig(
                         id: id,
                         name: name.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -460,11 +522,15 @@ private struct TunnelEditorSheet: View {
                         address: address.trimmingCharacters(in: .whitespacesAndNewlines),
                         username: username.isEmpty ? nil : username,
                         password: password.isEmpty ? nil : password,
+                        cipher: (type == .shadowsocks || type == .vmess) ? cipher : nil,
+                        uuid: (type == .vless || type == .vmess) ? uuid.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
                         tls: tlsCfg,
-                        udpEnabled: type == .socks5 ? udpEnabled : false,
+                        transport: trCfg,
+                        udpEnabled: supportsUDP ? udpEnabled : false,
                         quicFastReject: quicFastReject,
                         chain: nil,
-                        dialTimeoutMS: dialTimeoutMS
+                        dialTimeoutMS: dialTimeoutMS,
+                        subscriptionID: subscriptionID
                     )
                     onSave(saved)
                 }
@@ -473,7 +539,7 @@ private struct TunnelEditorSheet: View {
             }
         }
         .padding(18)
-        .frame(width: 500, height: 500)
+        .frame(width: 520, height: 560)
     }
 }
 

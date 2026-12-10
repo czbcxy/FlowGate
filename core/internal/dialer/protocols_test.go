@@ -1,0 +1,717 @@
+package dialer
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"hash/crc32"
+	"hash/fnv"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"golang.org/x/crypto/sha3"
+
+	"flowgate.local/core/internal/config"
+)
+
+func generateLoopbackTLSCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost", "trojan.test.local", "vless.test.local", "vmess.test.local"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  priv,
+	}
+}
+
+func TestShadowsocksAEADTCPEndToEnd(t *testing.T) {
+	ciphers := []string{"aes-128-gcm", "aes-256-gcm", "chacha20-poly1305"}
+	const password = "clean-room-ss-password-!@#"
+
+	for _, cipherName := range ciphers {
+		t.Run(cipherName, func(t *testing.T) {
+			spec, err := lookupSSCipher(cipherName)
+			if err != nil {
+				t.Fatalf("lookupSSCipher: %v", err)
+			}
+			masterKey := evpBytesToKey(password, spec.keySize)
+
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			defer ln.Close()
+
+			gotTargetCh := make(chan Addr, 1)
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+
+				// Read client salt and decrypt first chunk (target address).
+				clientSalt := make([]byte, spec.saltSize)
+				if _, err := io.ReadFull(conn, clientSalt); err != nil {
+					return
+				}
+				cSubkey, _ := deriveSSSubkey(masterKey, clientSalt, spec.keySize)
+				rAEAD, _ := spec.newAEAD(cSubkey)
+				rNonce := make([]byte, rAEAD.NonceSize())
+
+				readChunk := func() ([]byte, error) {
+					encLen := make([]byte, 2+rAEAD.Overhead())
+					if _, err := io.ReadFull(conn, encLen); err != nil {
+						return nil, err
+					}
+					lp, err := rAEAD.Open(nil, rNonce, encLen, nil)
+					if err != nil {
+						return nil, err
+					}
+					incrementLittleEndianNonce(rNonce)
+					plen := int(binary.BigEndian.Uint16(lp)) & ssMaxChunkPayload
+					encP := make([]byte, plen+rAEAD.Overhead())
+					if _, err := io.ReadFull(conn, encP); err != nil {
+						return nil, err
+					}
+					p, err := rAEAD.Open(nil, rNonce, encP, nil)
+					if err != nil {
+						return nil, err
+					}
+					incrementLittleEndianNonce(rNonce)
+					return p, nil
+				}
+
+				firstPlain, err := readChunk()
+				if err != nil {
+					return
+				}
+				dst, hdrLen, err := decodeSOCKS5AddrSlice(firstPlain)
+				if err != nil {
+					return
+				}
+				gotTargetCh <- dst
+
+				payload := append([]byte(nil), firstPlain[hdrLen:]...)
+				if len(payload) == 0 {
+					payload, err = readChunk()
+					if err != nil {
+						return
+					}
+				}
+
+				// Server encrypts response with fresh salt + HKDF subkey.
+				srvSalt := make([]byte, spec.saltSize)
+				_, _ = io.ReadFull(rand.Reader, srvSalt)
+				sSubkey, _ := deriveSSSubkey(masterKey, srvSalt, spec.keySize)
+				wAEAD, _ := spec.newAEAD(sSubkey)
+				wNonce := make([]byte, wAEAD.NonceSize())
+
+				reply := append([]byte("ss-echo:"), payload...)
+				var lp [2]byte
+				binary.BigEndian.PutUint16(lp[:], uint16(len(reply)))
+				encLen := wAEAD.Seal(nil, wNonce, lp[:], nil)
+				incrementLittleEndianNonce(wNonce)
+				encBody := wAEAD.Seal(nil, wNonce, reply, nil)
+				incrementLittleEndianNonce(wNonce)
+
+				var out bytes.Buffer
+				out.Write(srvSalt)
+				out.Write(encLen)
+				out.Write(encBody)
+				_, _ = conn.Write(out.Bytes())
+			}()
+
+			direct := NewDirectDialer("DIRECT", nil, 3*time.Second)
+			d, err := NewShadowsocksDialer("ss-1", ln.Addr().String(), cipherName, password, true, false, 3*time.Second, direct)
+			if err != nil {
+				t.Fatalf("NewShadowsocksDialer: %v", err)
+			}
+
+			wantTarget := Addr{Host: "example.org", Port: 443}
+			conn, err := d.DialTCP(context.Background(), wantTarget)
+			if err != nil {
+				t.Fatalf("DialTCP: %v", err)
+			}
+			defer conn.Close()
+
+			msg := []byte("hello-flowgate-shadowsocks")
+			if _, err := conn.Write(msg); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			reply := make([]byte, len("ss-echo:")+len(msg))
+			if _, err := io.ReadFull(conn, reply); err != nil {
+				t.Fatalf("ReadFull: %v", err)
+			}
+			if string(reply) != "ss-echo:hello-flowgate-shadowsocks" {
+				t.Fatalf("unexpected echo: %q", string(reply))
+			}
+
+			gotTarget := <-gotTargetCh
+			if gotTarget.Host != wantTarget.Host || gotTarget.Port != wantTarget.Port {
+				t.Fatalf("server decoded target %+v, want %+v", gotTarget, wantTarget)
+			}
+		})
+	}
+}
+
+func TestShadowsocksAEADUDPEndToEnd(t *testing.T) {
+	const password = "ss-udp-secret-password"
+	spec, _ := lookupSSCipher("chacha20-poly1305")
+	masterKey := evpBytesToKey(password, spec.keySize)
+
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer pc.Close()
+
+	go func() {
+		buf := make([]byte, 4096)
+		n, raddr, err := pc.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		salt := buf[:spec.saltSize]
+		ct := buf[spec.saltSize:n]
+		subkey, _ := deriveSSSubkey(masterKey, salt, spec.keySize)
+		aead, _ := spec.newAEAD(subkey)
+		zeroNonce := make([]byte, aead.NonceSize())
+		plain, err := aead.Open(nil, zeroNonce, ct, nil)
+		if err != nil {
+			return
+		}
+		dst, hdrLen, err := decodeSOCKS5AddrSlice(plain)
+		if err != nil {
+			return
+		}
+		replyPayload := append([]byte("udp-ack:"), plain[hdrLen:]...)
+		addrBytes, _ := encodeSOCKS5Addr(dst)
+		respPlain := append(addrBytes, replyPayload...)
+
+		srvSalt := make([]byte, spec.saltSize)
+		_, _ = io.ReadFull(rand.Reader, srvSalt)
+		srvSub, _ := deriveSSSubkey(masterKey, srvSalt, spec.keySize)
+		srvAEAD, _ := spec.newAEAD(srvSub)
+		sealed := srvAEAD.Seal(srvSalt, zeroNonce, respPlain, nil)
+		_, _ = pc.WriteTo(sealed, raddr)
+	}()
+
+	direct := NewDirectDialer("DIRECT", nil, 3*time.Second)
+	d, err := NewShadowsocksDialer("ss-udp", pc.LocalAddr().String(), "chacha20-poly1305", password, true, false, 3*time.Second, direct)
+	if err != nil {
+		t.Fatalf("NewShadowsocksDialer: %v", err)
+	}
+	dst := Addr{Host: "1.1.1.1", IP: netip.MustParseAddr("1.1.1.1"), Port: 53}
+	uc, err := d.DialUDP(context.Background(), dst)
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer uc.Close()
+	_ = uc.SetDeadline(time.Now().Add(3 * time.Second))
+
+	if _, err := uc.WriteToAddr([]byte("dns-query"), dst); err != nil {
+		t.Fatalf("WriteToAddr: %v", err)
+	}
+	out := make([]byte, 256)
+	n, src, err := uc.ReadFromAddr(out)
+	if err != nil {
+		t.Fatalf("ReadFromAddr: %v", err)
+	}
+	if string(out[:n]) != "udp-ack:dns-query" {
+		t.Fatalf("unexpected udp reply %q", string(out[:n]))
+	}
+	if src.Host != "1.1.1.1" || src.Port != 53 {
+		t.Fatalf("unexpected udp src %+v", src)
+	}
+}
+
+func TestTrojanTLSAndWebSocketEndToEnd(t *testing.T) {
+	const password = "trojan-super-secret"
+	wantHash := sha256.Sum224([]byte(password))
+	wantHashHex := hex.EncodeToString(wantHash[:])
+	cert := generateLoopbackTLSCert(t)
+
+	t.Run("TLS", func(t *testing.T) {
+		ln, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS13,
+		})
+		if err != nil {
+			t.Fatalf("tls.Listen: %v", err)
+		}
+		defer ln.Close()
+
+		gotTargetCh := make(chan Addr, 1)
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+
+			hdrHash := make([]byte, 58)
+			if _, err := io.ReadFull(conn, hdrHash); err != nil {
+				return
+			}
+			if string(hdrHash[:56]) != wantHashHex || string(hdrHash[56:58]) != "\r\n" {
+				return
+			}
+			var cmdAtyp [2]byte
+			if _, err := io.ReadFull(conn, cmdAtyp[:]); err != nil {
+				return
+			}
+			dst, err := readSOCKS5Addr(conn, cmdAtyp[1])
+			if err != nil {
+				return
+			}
+			var crlf [2]byte
+			if _, err := io.ReadFull(conn, crlf[:]); err != nil || string(crlf[:]) != "\r\n" {
+				return
+			}
+			gotTargetCh <- dst
+
+			buf := make([]byte, 64)
+			n, err := conn.Read(buf)
+			if err != nil {
+				return
+			}
+			_, _ = conn.Write(append([]byte("trojan-ok:"), buf[:n]...))
+		}()
+
+		direct := NewDirectDialer("DIRECT", nil, 3*time.Second)
+		d, err := NewTrojanDialer(
+			"tr-1",
+			ln.Addr().String(),
+			password,
+			config.TLSConfig{Enabled: true, ServerName: "trojan.test.local", InsecureSkipVerify: true},
+			nil,
+			false,
+			true,
+			3*time.Second,
+			direct,
+		)
+		if err != nil {
+			t.Fatalf("NewTrojanDialer: %v", err)
+		}
+
+		wantTarget := Addr{Host: "api.github.com", Port: 443}
+		conn, err := d.DialTCP(context.Background(), wantTarget)
+		if err != nil {
+			t.Fatalf("DialTCP: %v", err)
+		}
+		defer conn.Close()
+
+		if _, err := conn.Write([]byte("ping-trojan")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		resp := make([]byte, len("trojan-ok:ping-trojan"))
+		if _, err := io.ReadFull(conn, resp); err != nil {
+			t.Fatalf("ReadFull: %v", err)
+		}
+		if string(resp) != "trojan-ok:ping-trojan" {
+			t.Fatalf("unexpected trojan reply: %q", string(resp))
+		}
+		gotTarget := <-gotTargetCh
+		if gotTarget.Host != wantTarget.Host || gotTarget.Port != wantTarget.Port {
+			t.Fatalf("decoded target %+v, want %+v", gotTarget, wantTarget)
+		}
+	})
+
+	t.Run("TLS+WebSocket", func(t *testing.T) {
+		upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/trojan-ws", func(w http.ResponseWriter, r *http.Request) {
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.Close()
+			c := &wsNetConn{ws: ws}
+			hdrHash := make([]byte, 58)
+			if _, err := io.ReadFull(c, hdrHash); err != nil || string(hdrHash[:56]) != wantHashHex {
+				return
+			}
+			var cmdAtyp [2]byte
+			if _, err := io.ReadFull(c, cmdAtyp[:]); err != nil {
+				return
+			}
+			if _, err := readSOCKS5Addr(c, cmdAtyp[1]); err != nil {
+				return
+			}
+			var crlf [2]byte
+			_, _ = io.ReadFull(c, crlf[:])
+			buf := make([]byte, 64)
+			n, err := c.Read(buf)
+			if err != nil {
+				return
+			}
+			_, _ = c.Write(append([]byte("trojan-ws:"), buf[:n]...))
+		})
+
+		rawLn, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+		if err != nil {
+			t.Fatalf("tls.Listen: %v", err)
+		}
+		srv := &http.Server{Handler: mux}
+		go func() { _ = srv.Serve(rawLn) }()
+		defer srv.Close()
+
+		direct := NewDirectDialer("DIRECT", nil, 3*time.Second)
+		d, err := NewTrojanDialer(
+			"tr-ws",
+			rawLn.Addr().String(),
+			password,
+			config.TLSConfig{Enabled: true, ServerName: "trojan.test.local", InsecureSkipVerify: true},
+			&config.TransportConfig{Type: config.TransportWS, Path: "/trojan-ws", Host: "trojan.test.local"},
+			false,
+			true,
+			3*time.Second,
+			direct,
+		)
+		if err != nil {
+			t.Fatalf("NewTrojanDialer ws: %v", err)
+		}
+		conn, err := d.DialTCP(context.Background(), Addr{Host: "example.com", Port: 443})
+		if err != nil {
+			t.Fatalf("DialTCP ws: %v", err)
+		}
+		defer conn.Close()
+		_, _ = conn.Write([]byte("ws-hello"))
+		resp := make([]byte, len("trojan-ws:ws-hello"))
+		if _, err := io.ReadFull(conn, resp); err != nil {
+			t.Fatalf("ReadFull ws: %v", err)
+		}
+		if string(resp) != "trojan-ws:ws-hello" {
+			t.Fatalf("unexpected ws reply: %q", string(resp))
+		}
+	})
+}
+
+func TestVLESSTLSAndWSEndToEnd(t *testing.T) {
+	const uuidStr = "12345678-9abc-def0-1234-56789abcdef0"
+	wantUUID, _ := config.ParseUUID(uuidStr)
+	cert := generateLoopbackTLSCert(t)
+
+	ln, err := tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	if err != nil {
+		t.Fatalf("tls.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	gotTargetCh := make(chan Addr, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		var ver [1]byte
+		var uid [16]byte
+		var addonsLen [1]byte
+		var cmdPortAtyp [4]byte
+		if _, err := io.ReadFull(conn, ver[:]); err != nil || ver[0] != 0x00 {
+			return
+		}
+		if _, err := io.ReadFull(conn, uid[:]); err != nil || uid != wantUUID {
+			return
+		}
+		if _, err := io.ReadFull(conn, addonsLen[:]); err != nil {
+			return
+		}
+		if addonsLen[0] > 0 {
+			_, _ = io.ReadFull(conn, make([]byte, addonsLen[0]))
+		}
+		if _, err := io.ReadFull(conn, cmdPortAtyp[:]); err != nil {
+			return
+		}
+		port := binary.BigEndian.Uint16(cmdPortAtyp[1:3])
+		var host string
+		switch cmdPortAtyp[3] {
+		case vlessAtypDomain:
+			var dl [1]byte
+			_, _ = io.ReadFull(conn, dl[:])
+			db := make([]byte, dl[0])
+			_, _ = io.ReadFull(conn, db)
+			host = string(db)
+		case vlessAtypIPv4:
+			var b [4]byte
+			_, _ = io.ReadFull(conn, b[:])
+			host = netip.AddrFrom4(b).String()
+		}
+		gotTargetCh <- Addr{Host: host, Port: port}
+
+		// Send VLESS v0 response header (version=0x00, addonsLen=0x00) + echoed payload.
+		buf := make([]byte, 64)
+		n, err := conn.Read(buf)
+		if err != nil {
+			return
+		}
+		_, _ = conn.Write(append([]byte{0x00, 0x00}, append([]byte("vless-ok:"), buf[:n]...)...))
+	}()
+
+	direct := NewDirectDialer("DIRECT", nil, 3*time.Second)
+	d, err := NewVLESSDialer(
+		"vl-1",
+		ln.Addr().String(),
+		uuidStr,
+		config.TLSConfig{Enabled: true, ServerName: "vless.test.local", InsecureSkipVerify: true},
+		nil,
+		false,
+		true,
+		3*time.Second,
+		direct,
+	)
+	if err != nil {
+		t.Fatalf("NewVLESSDialer: %v", err)
+	}
+
+	wantTarget := Addr{Host: "golang.org", Port: 443}
+	conn, err := d.DialTCP(context.Background(), wantTarget)
+	if err != nil {
+		t.Fatalf("DialTCP: %v", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.Write([]byte("hello-vless")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	resp := make([]byte, len("vless-ok:hello-vless"))
+	if _, err := io.ReadFull(conn, resp); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	if string(resp) != "vless-ok:hello-vless" {
+		t.Fatalf("unexpected vless reply: %q", string(resp))
+	}
+	gotTarget := <-gotTargetCh
+	if gotTarget.Host != wantTarget.Host || gotTarget.Port != wantTarget.Port {
+		t.Fatalf("server decoded target %+v, want %+v", gotTarget, wantTarget)
+	}
+}
+
+func TestVMessAEADEndToEnd(t *testing.T) {
+	const uuidStr = "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+	uid, _ := config.ParseUUID(uuidStr)
+
+	ciphers := []string{"aes-128-gcm", "chacha20-poly1305"}
+	for _, cipherName := range ciphers {
+		t.Run(cipherName, func(t *testing.T) {
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen: %v", err)
+			}
+			defer ln.Close()
+
+			// Compute expected server CmdKey = MD5(UUID || magic).
+			dTmp, err := NewVMessDialer("tmp", ln.Addr().String(), uuidStr, cipherName, config.TLSConfig{}, nil, true, 3*time.Second, nil)
+			if err != nil {
+				t.Fatalf("NewVMessDialer: %v", err)
+			}
+			cmdKey := dTmp.cmdKey[:]
+
+			gotTargetCh := make(chan Addr, 1)
+			errCh := make(chan error, 1)
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+
+				// 1. Read AuthID(16) || EncLen(18) || ConnNonce(8).
+				var prefix [42]byte
+				if _, err := io.ReadFull(conn, prefix[:]); err != nil {
+					errCh <- err
+					return
+				}
+				authID := prefix[0:16]
+				encLen := prefix[16:34]
+				connNonce := prefix[34:42]
+
+				// Verify AuthID decrypts and CRC32 matches.
+				authKey := vmessKDF(cmdKey, vmessKDFSaltAuthID)[:16]
+				authBlk, _ := aes.NewCipher(authKey)
+				var authPlain [16]byte
+				authBlk.Decrypt(authPlain[:], authID)
+				if crc32.ChecksumIEEE(authPlain[:12]) != binary.BigEndian.Uint32(authPlain[12:16]) {
+					errCh <- fmt.Errorf("authID crc32 mismatch for uuid %x", uid)
+					return
+				}
+
+				// Decrypt header length.
+				lenKey := vmessKDF(cmdKey, vmessKDFSaltHeaderLenKey, authID, connNonce)[:16]
+				lenIV := vmessKDF(cmdKey, vmessKDFSaltHeaderLenIV, authID, connNonce)[:12]
+				lenBlk, _ := aes.NewCipher(lenKey)
+				lenGCM, _ := cipher.NewGCM(lenBlk)
+				lenPlain, err := lenGCM.Open(nil, lenIV, encLen, authID)
+				if err != nil {
+					errCh <- fmt.Errorf("open header len: %w", err)
+					return
+				}
+				hdrLen := int(binary.BigEndian.Uint16(lenPlain))
+
+				encHdr := make([]byte, hdrLen+16)
+				if _, err := io.ReadFull(conn, encHdr); err != nil {
+					errCh <- err
+					return
+				}
+				hdrKey := vmessKDF(cmdKey, vmessKDFSaltHeaderKey, authID, connNonce)[:16]
+				hdrIV := vmessKDF(cmdKey, vmessKDFSaltHeaderIV, authID, connNonce)[:12]
+				hdrBlk, _ := aes.NewCipher(hdrKey)
+				hdrGCM, _ := cipher.NewGCM(hdrBlk)
+				hdrPlain, err := hdrGCM.Open(nil, hdrIV, encHdr, authID)
+				if err != nil {
+					errCh <- fmt.Errorf("open header: %w", err)
+					return
+				}
+
+				// Verify FNV1a-32 checksum.
+				fnvCheck := fnv.New32a()
+				_, _ = fnvCheck.Write(hdrPlain[:len(hdrPlain)-4])
+				if fnvCheck.Sum32() != binary.BigEndian.Uint32(hdrPlain[len(hdrPlain)-4:]) {
+					errCh <- fmt.Errorf("header fnv32 mismatch")
+					return
+				}
+
+				bodyIV := hdrPlain[1:17]
+				bodyKey := hdrPlain[17:33]
+				respAuth := hdrPlain[33]
+				sec := hdrPlain[35] & 0x0F
+				port := binary.BigEndian.Uint16(hdrPlain[38:40])
+				atyp := hdrPlain[40]
+				var host string
+				if atyp == vlessAtypDomain {
+					dlen := int(hdrPlain[41])
+					host = string(hdrPlain[42 : 42+dlen])
+				}
+				gotTargetCh <- Addr{Host: host, Port: port}
+
+				// Read one masked AEAD body chunk from client.
+				cMask := sha3.NewShake128()
+				_, _ = cMask.Write(bodyIV)
+				cAEAD, _ := vmessBuildBodyAEAD(sec, bodyKey)
+
+				var lb [2]byte
+				if _, err := io.ReadFull(conn, lb[:]); err != nil {
+					errCh <- err
+					return
+				}
+				chunkLen := int(binary.BigEndian.Uint16(lb[:]) ^ nextShakeMask(cMask))
+				encChunk := make([]byte, chunkLen)
+				if _, err := io.ReadFull(conn, encChunk); err != nil {
+					errCh <- err
+					return
+				}
+				clientMsg, err := cAEAD.Open(nil, vmessChunkNonce(0, bodyIV), encChunk, nil)
+				if err != nil {
+					errCh <- fmt.Errorf("open client chunk: %w", err)
+					return
+				}
+
+				// Send AEAD response header + one AEAD response chunk.
+				rKeySum := sha256.Sum256(bodyKey)
+				rIVSum := sha256.Sum256(bodyIV)
+				respKey := rKeySum[:16]
+				respIV := rIVSum[:16]
+
+				respHdrPlain := []byte{respAuth, 0x00, 0x00, 0x00}
+				var rlPlain [2]byte
+				binary.BigEndian.PutUint16(rlPlain[:], uint16(len(respHdrPlain)))
+
+				rlKey := vmessKDF(respKey, vmessKDFSaltRespLenKey)[:16]
+				rlIV := vmessKDF(respIV, vmessKDFSaltRespLenIV)[:12]
+				rlBlk, _ := aes.NewCipher(rlKey)
+				rlGCM, _ := cipher.NewGCM(rlBlk)
+				encRespLen := rlGCM.Seal(nil, rlIV, rlPlain[:], nil)
+
+				rhKey := vmessKDF(respKey, vmessKDFSaltRespHeaderKey)[:16]
+				rhIV := vmessKDF(respIV, vmessKDFSaltRespHeaderIV)[:12]
+				rhBlk, _ := aes.NewCipher(rhKey)
+				rhGCM, _ := cipher.NewGCM(rhBlk)
+				encRespHdr := rhGCM.Seal(nil, rhIV, respHdrPlain, nil)
+
+				sMask := sha3.NewShake128()
+				_, _ = sMask.Write(respIV)
+				sAEAD, _ := vmessBuildBodyAEAD(sec, respKey)
+				replyBody := append([]byte("vmess-aead:"), clientMsg...)
+				sealedBody := sAEAD.Seal(nil, vmessChunkNonce(0, respIV), replyBody, nil)
+				var slb [2]byte
+				binary.BigEndian.PutUint16(slb[:], uint16(len(sealedBody))^nextShakeMask(sMask))
+
+				var wire bytes.Buffer
+				wire.Write(encRespLen)
+				wire.Write(encRespHdr)
+				wire.Write(slb[:])
+				wire.Write(sealedBody)
+				_, _ = conn.Write(wire.Bytes())
+				errCh <- nil
+			}()
+
+			direct := NewDirectDialer("DIRECT", nil, 3*time.Second)
+			d, err := NewVMessDialer("vm-1", ln.Addr().String(), uuidStr, cipherName, config.TLSConfig{}, nil, true, 3*time.Second, direct)
+			if err != nil {
+				t.Fatalf("NewVMessDialer: %v", err)
+			}
+
+			wantTarget := Addr{Host: "vmess.target.example", Port: 443}
+			conn, err := d.DialTCP(context.Background(), wantTarget)
+			if err != nil {
+				t.Fatalf("DialTCP: %v", err)
+			}
+			defer conn.Close()
+
+			if _, err := conn.Write([]byte("ping-vmess")); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			reply := make([]byte, len("vmess-aead:ping-vmess"))
+			if _, err := io.ReadFull(conn, reply); err != nil {
+				t.Fatalf("ReadFull: %v", err)
+			}
+			if string(reply) != "vmess-aead:ping-vmess" {
+				t.Fatalf("unexpected vmess reply: %q", string(reply))
+			}
+
+			if srvErr := <-errCh; srvErr != nil {
+				t.Fatalf("mock vmess server error: %v", srvErr)
+			}
+			gotTarget := <-gotTargetCh
+			if gotTarget.Host != wantTarget.Host || gotTarget.Port != wantTarget.Port {
+				t.Fatalf("server decoded target %+v, want %+v", gotTarget, wantTarget)
+			}
+		})
+	}
+}

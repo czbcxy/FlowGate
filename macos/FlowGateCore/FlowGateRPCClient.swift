@@ -408,6 +408,94 @@ public final class FlowGateRPCClient: @unchecked Sendable {
         )
     }
 
+    public func importSubscription(
+        url: String? = nil,
+        rawText: String? = nil,
+        name: String? = nil,
+        strategy: GroupStrategy = .lowestRTT,
+        setAsDefault: Bool = false
+    ) async throws -> SubscriptionImportResult {
+        struct Params: Encodable {
+            let url: String?
+            let rawText: String?
+            let name: String?
+            let strategy: String
+            let setAsDefault: Bool
+            enum CodingKeys: String, CodingKey {
+                case url
+                case rawText = "raw_text"
+                case name
+                case strategy
+                case setAsDefault = "set_as_default"
+            }
+        }
+        return try await call(
+            method: "import_subscription",
+            params: Params(
+                url: url,
+                rawText: rawText,
+                name: name,
+                strategy: strategy.rawValue,
+                setAsDefault: setAsDefault
+            ),
+            timeoutSeconds: 32.0,
+            responseType: SubscriptionImportResult.self
+        )
+    }
+
+    public func refreshSubscription(id: String) async throws -> SubscriptionImportResult {
+        struct Params: Encodable { let id: String }
+        return try await call(
+            method: "refresh_subscription",
+            params: Params(id: id),
+            timeoutSeconds: 32.0,
+            responseType: SubscriptionImportResult.self
+        )
+    }
+
+    public func deleteSubscription(id: String) async throws -> FlowGateConfig {
+        struct Params: Encodable { let id: String }
+        return try await call(
+            method: "delete_subscription",
+            params: Params(id: id),
+            timeoutSeconds: 10.0,
+            responseType: FlowGateConfig.self
+        )
+    }
+
+    public func probeLocalProxies(ports: [Int]? = nil) async throws -> [LocalProxyCandidate] {
+        struct Params: Encodable { let ports: [Int]? }
+        return try await call(
+            method: "probe_local_proxies",
+            params: Params(ports: ports),
+            timeoutSeconds: 8.0,
+            responseType: [LocalProxyCandidate].self
+        )
+    }
+
+    public func diagnoseAll(
+        tunnelIDs: [String]? = nil,
+        probeTarget: String = "1.1.1.1:443",
+        timeoutMS: Int = 6000
+    ) async throws -> [DiagnosticReport] {
+        struct Params: Encodable {
+            let tunnelIDs: [String]?
+            let probeTarget: String
+            let timeoutMS: Int
+            enum CodingKeys: String, CodingKey {
+                case tunnelIDs = "tunnel_ids"
+                case probeTarget = "probe_target"
+                case timeoutMS = "timeout_ms"
+            }
+        }
+        return try await call(
+            method: "diagnose_all",
+            params: Params(tunnelIDs: tunnelIDs, probeTarget: probeTarget, timeoutMS: timeoutMS),
+            timeoutSeconds: 35.0,
+            responseType: [DiagnosticReport].self
+        )
+    }
+
     public func shutdown() async throws {
         struct Res: Decodable, Sendable { let status: String }
         _ = try await callNoParams(method: "shutdown", timeoutSeconds: 3.0, responseType: Res.self)

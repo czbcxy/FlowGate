@@ -86,6 +86,105 @@ final class FlowGateUnitTests: XCTestCase {
         XCTAssertNotNil(FlowGateJSON.parseRFC3339Date("0001-01-01T00:00:00Z"))
     }
 
+    func testSubscriptionAndModernProtocolConfigRoundTrip() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("fg-sub-unit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = FlowGateConfigStore(configURL: tempDir.appendingPathComponent("config.json"))
+        var cfg = FlowGateConfig.defaultConfig(socketPath: "/tmp/fg-sub.sock")
+        cfg.subscriptions = [
+            SubscriptionConfig(
+                id: "sub-01",
+                name: "CloudRoute",
+                url: "https://sub.example.com/profile.yaml",
+                nodePrefix: "sub-01",
+                groupID: "group-sub-01",
+                uploadBytes: 6_549_825_126,
+                downloadBytes: 42_949_672_960,
+                usedBytes: 49_499_498_086,
+                totalBytes: 322_122_547_200,
+                expireUnix: 1_798_761_600,
+                updateIntervalHrs: 12,
+                updatedAt: "2026-12-10T08:00:00Z",
+                nodeCount: 5,
+                supportedCount: 4,
+                unsupportedCount: 1,
+                unsupportedNodes: [
+                    UnsupportedNode(name: "HY2 Node", protocolName: "hysteria2", unsupportedReason: "暂未内置直连支持"),
+                ]
+            ),
+        ]
+        cfg.tunnels = [
+            TunnelConfig(
+                id: "sub-01-01",
+                name: "HK SS",
+                type: .shadowsocks,
+                address: "hk.example.com:8388",
+                password: "ss-password",
+                cipher: "aes-256-gcm",
+                udpEnabled: true,
+                quicFastReject: false,
+                subscriptionID: "sub-01"
+            ),
+            TunnelConfig(
+                id: "sub-01-02",
+                name: "SG Trojan WS",
+                type: .trojan,
+                address: "sg.example.com:443",
+                password: "tr-password",
+                tls: TLSConfig(enabled: true, serverName: "sg.example.com", insecureSkipVerify: false, alpn: ["h2", "http/1.1"]),
+                transport: TransportConfig(type: "ws", path: "/trojan", host: "sg.example.com"),
+                udpEnabled: true,
+                quicFastReject: false,
+                subscriptionID: "sub-01"
+            ),
+            TunnelConfig(
+                id: "sub-01-03",
+                name: "JP VLESS",
+                type: .vless,
+                address: "jp.example.com:443",
+                uuid: "12345678-9abc-def0-1234-56789abcdef0",
+                tls: TLSConfig(enabled: true, serverName: "jp.example.com"),
+                udpEnabled: true,
+                quicFastReject: false,
+                subscriptionID: "sub-01"
+            ),
+            TunnelConfig(
+                id: "sub-01-04",
+                name: "US VMess",
+                type: .vmess,
+                address: "us.example.com:443",
+                cipher: "chacha20-poly1305",
+                uuid: "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+                alterID: 0,
+                tls: TLSConfig(enabled: true, serverName: "us.example.com"),
+                transport: TransportConfig(type: "ws", path: "/vmess", host: "cdn.example.com"),
+                udpEnabled: false,
+                quicFastReject: true,
+                subscriptionID: "sub-01"
+            ),
+        ]
+        cfg.tunnelGroups = [
+            TunnelGroupConfig(
+                id: "group-sub-01",
+                name: "订阅优选 (CloudRoute)",
+                strategy: .lowestRTT,
+                members: ["sub-01-01", "sub-01-02", "sub-01-03", "sub-01-04"]
+            ),
+        ]
+        cfg.defaultTarget = "group-sub-01"
+
+        try store.save(cfg)
+        let loaded = store.loadOrDefault()
+        XCTAssertEqual(loaded, cfg)
+        XCTAssertEqual(loaded.subscriptions?.first?.hostDisplay, "sub.example.com")
+        XCTAssertGreaterThan(loaded.subscriptions?.first?.usageFraction ?? 0, 0.15)
+        XCTAssertLessThan(loaded.subscriptions?.first?.usageFraction ?? 1, 0.16)
+        XCTAssertEqual(FlowGateFormat.expireDate(0), "长期有效")
+        XCTAssertTrue(FlowGateFormat.expireDate(1_798_761_600).contains("2027-01-01") || FlowGateFormat.expireDate(1_798_761_600).contains("2026-12-31"))
+    }
+
     // MARK: - App Icon Renderer Verification
 
     func testAppIconRendererProducesValidNonBlankMultiResolutionImages() throws {
