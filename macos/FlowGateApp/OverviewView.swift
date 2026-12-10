@@ -30,7 +30,7 @@ struct OverviewView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("概览")
                     .font(.largeTitle.bold())
-                Text("双挡分流引擎状态、实时吞吐与常用快捷入口")
+                Text("连接状态、实时速度与常用入口")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }

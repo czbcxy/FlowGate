@@ -32,6 +32,20 @@ struct MenuBarContentView: View {
     @ObservedObject var viewModel: FlowGateViewModel
     @Environment(\.openWindow) private var openWindow
 
+    /// 「在线 · 很快」in simple mode; keeps the gear name in pro mode.
+    private var statusLine: String {
+        guard viewModel.isEngineConnected else {
+            return viewModel.isSimpleMode ? "没连上" : "引擎未连接"
+        }
+        if viewModel.isSimpleMode {
+            if let ms = viewModel.currentLineLatencyMS {
+                return "在线 · \(SimpleCopy.latencyWord(ms))"
+            }
+            return "在线"
+        }
+        return "在线 · \(viewModel.status.mode.shortName)"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             // Header
@@ -47,80 +61,84 @@ struct MenuBarContentView: View {
                         Circle()
                             .fill(viewModel.isEngineConnected ? Color.green : Color.orange)
                             .frame(width: 7, height: 7)
-                        Text(viewModel.isEngineConnected ? "在线 · \(viewModel.status.mode.shortName)" : "引擎未连接")
+                        Text(statusLine)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
-                Text("\(viewModel.status.traffic.activeConns) 流")
-                    .font(.caption.monospacedDigit())
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                if !viewModel.isSimpleMode {
+                    Text("\(viewModel.status.traffic.activeConns) 流")
+                        .font(.caption.monospacedDigit())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                }
             }
 
             Divider()
 
-            // Live speed telemetry
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Label("实时上传", systemImage: "arrow.up.circle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text(FlowGateFormat.rate(viewModel.status.traffic.txBytesPerSec))
-                        .font(.system(.callout, design: .monospaced).weight(.semibold))
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Label("实时下载", systemImage: "arrow.down.circle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text(FlowGateFormat.rate(viewModel.status.traffic.rxBytesPerSec))
-                        .font(.system(.callout, design: .monospaced).weight(.semibold))
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(8)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-
-            // Quick Gear Switch
-            VStack(alignment: .leading, spacing: 6) {
-                Text("运行挡位")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Picker("运行挡位", selection: Binding(
-                    get: { viewModel.status.mode },
-                    set: { newMode in
-                        Task { await viewModel.switchGear(to: newMode) }
-                    }
-                )) {
-                    Text("本地网关").tag(EngineMode.localGateway)
-                    Text("TUN 全局").tag(EngineMode.utunTun)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-            }
-
-            // System proxy quick toggle (Gear 1 only)
-            if viewModel.status.mode == .localGateway {
-                Toggle(isOn: Binding(
-                    get: { viewModel.systemProxyEnabled },
-                    set: { viewModel.setSystemProxy(enabled: $0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("接管系统代理")
-                            .font(.subheadline)
-                        Text(viewModel.status.gatewayAddr ?? viewModel.config.engine.localGateway.listenAddr)
-                            .font(.caption2.monospaced())
+            if !viewModel.isSimpleMode {
+                // Live speed telemetry
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("实时上传", systemImage: "arrow.up.circle.fill")
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
+                        Text(FlowGateFormat.rate(viewModel.status.traffic.txBytesPerSec))
+                            .font(.system(.callout, design: .monospaced).weight(.semibold))
                     }
-                }
-                .toggleStyle(.switch)
-            }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-            Divider()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("实时下载", systemImage: "arrow.down.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(FlowGateFormat.rate(viewModel.status.traffic.rxBytesPerSec))
+                            .font(.system(.callout, design: .monospaced).weight(.semibold))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+
+                // Quick Gear Switch
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("运行挡位")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("运行挡位", selection: Binding(
+                        get: { viewModel.status.mode },
+                        set: { newMode in
+                            Task { await viewModel.switchGear(to: newMode) }
+                        }
+                    )) {
+                        Text("本地网关").tag(EngineMode.localGateway)
+                        Text("TUN 全局").tag(EngineMode.utunTun)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+
+                // System proxy quick toggle (Gear 1 only)
+                if viewModel.status.mode == .localGateway {
+                    Toggle(isOn: Binding(
+                        get: { viewModel.systemProxyEnabled },
+                        set: { viewModel.setSystemProxy(enabled: $0) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("接管系统代理")
+                                .font(.subheadline)
+                            Text(viewModel.status.gatewayAddr ?? viewModel.config.engine.localGateway.listenAddr)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .toggleStyle(.switch)
+                }
+
+                Divider()
+            }
 
             // Quick Actions
             VStack(spacing: 4) {
@@ -145,7 +163,9 @@ struct MenuBarContentView: View {
                         }
                     } label: {
                         Label(
-                            viewModel.isEngineConnected ? "停止引擎" : "启动引擎",
+                            viewModel.isEngineConnected
+                                ? (viewModel.isSimpleMode ? "断开" : "停止引擎")
+                                : (viewModel.isSimpleMode ? "连接" : "启动引擎"),
                             systemImage: viewModel.isEngineConnected ? "stop.circle" : "play.circle"
                         )
                         .frame(maxWidth: .infinity)

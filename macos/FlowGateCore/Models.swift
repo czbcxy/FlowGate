@@ -1230,6 +1230,22 @@ public struct DiagnosticStage: Codable, Equatable, Sendable, Identifiable {
 
     public var id: String { key }
 
+    public init(
+        key: String,
+        name: String = "",
+        status: String,
+        latencyMS: Int64 = 0,
+        detail: String = "",
+        error: String? = nil
+    ) {
+        self.key = key
+        self.name = name
+        self.status = status
+        self.latencyMS = latencyMS
+        self.detail = detail
+        self.error = error
+    }
+
     enum CodingKeys: String, CodingKey {
         case key
         case name
@@ -1261,6 +1277,26 @@ public struct DiagnosticReport: Codable, Equatable, Sendable, Identifiable {
         case totalLatencyMS = "total_latency_ms"
         case summary
         case stages
+    }
+
+    public init(
+        tunnelID: String,
+        tunnelName: String? = nil,
+        tunnelType: String? = nil,
+        probeTarget: String = "",
+        healthy: Bool = false,
+        totalLatencyMS: Int64 = 0,
+        summary: String = "",
+        stages: [DiagnosticStage] = []
+    ) {
+        self.tunnelID = tunnelID
+        self.tunnelName = tunnelName
+        self.tunnelType = tunnelType
+        self.probeTarget = probeTarget
+        self.healthy = healthy
+        self.totalLatencyMS = totalLatencyMS
+        self.summary = summary
+        self.stages = stages
     }
 
     public init(from decoder: Decoder) throws {

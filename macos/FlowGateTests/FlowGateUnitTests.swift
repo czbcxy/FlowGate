@@ -683,6 +683,87 @@ final class FlowGateUnitTests: XCTestCase {
         sub.expireUnix = Int64(Date().addingTimeInterval(-86400).timeIntervalSince1970)
         XCTAssertEqual(sub.daysUntilExpiry(), -1)
     }
+
+    // MARK: - Simple Mode Friendly Copy & Routing Helpers
+
+    func testSimpleCopyLatencyWordBuckets() {
+        XCTAssertEqual(SimpleCopy.latencyWord(0), "很快")
+        XCTAssertEqual(SimpleCopy.latencyWord(68), "很快")
+        XCTAssertEqual(SimpleCopy.latencyWord(149), "很快")
+        XCTAssertEqual(SimpleCopy.latencyWord(150), "一般")
+        XCTAssertEqual(SimpleCopy.latencyWord(349), "一般")
+        XCTAssertEqual(SimpleCopy.latencyWord(350), "很慢")
+        XCTAssertEqual(SimpleCopy.latencyText(nil), nil)
+        XCTAssertEqual(SimpleCopy.latencyText(68), "很快 · 68ms")
+    }
+
+    func testSimpleCopyTargetLabelHidesDirectAndReject() {
+        var cfg = FlowGateConfig.defaultConfig()
+        cfg.tunnels = [
+            TunnelConfig(id: "t1", name: "香港-03", type: .trojan, address: "hk.example.com:443")
+        ]
+        XCTAssertEqual(SimpleCopy.targetLabel("DIRECT", config: cfg), "不走代理")
+        XCTAssertEqual(SimpleCopy.targetLabel("REJECT", config: cfg), "拦截")
+        XCTAssertEqual(SimpleCopy.targetLabel("t1", config: cfg), "香港-03")
+    }
+
+    func testSimpleCopyConclusionTranslatesFailedStages() {
+        let healthy = DiagnosticReport(tunnelID: "t1", healthy: true, stages: [
+            DiagnosticStage(key: "dns", status: "ok"),
+            DiagnosticStage(key: "tcp", status: "ok"),
+        ])
+        XCTAssertNil(SimpleCopy.failedStageKey(of: healthy))
+        XCTAssertEqual(SimpleCopy.conclusion(for: healthy), "这条线路是通的。")
+
+        for (key, needle) in [
+            ("dns", "地址找不到"),
+            ("tcp", "握手超时"),
+            ("auth", "卡在认证"),
+            ("egress", "出不了网"),
+        ] {
+            let report = DiagnosticReport(tunnelID: "t1", stages: [
+                DiagnosticStage(key: key, status: "failed", detail: "x"),
+            ])
+            XCTAssertEqual(SimpleCopy.failedStageKey(of: report), key)
+            XCTAssertTrue(SimpleCopy.conclusion(for: report).contains(needle), "stage \(key)")
+        }
+
+        let noStages = DiagnosticReport(tunnelID: "t1")
+        XCTAssertEqual(SimpleCopy.conclusion(for: noStages), "这条线路暂时不通。")
+    }
+
+    func testSimpleRoutingPolicyRoundTripAndLookup() {
+        XCTAssertEqual(SimpleRouting.policyID(forAppToken: "WeChat.app"), "simple-wechat.app")
+
+        let proxyPolicy = SimpleRouting.makePolicy(
+            appToken: "WeChat.app", appName: "微信",
+            choice: .proxy, proxyTarget: "group-sub-1"
+        )
+        XCTAssertEqual(proxyPolicy.target, "group-sub-1")
+        XCTAssertEqual(proxyPolicy.match.processes, ["WeChat.app"])
+        XCTAssertEqual(proxyPolicy.match.includeDescendants, true)
+        XCTAssertEqual(SimpleRouting.routeChoice(of: proxyPolicy), .proxy)
+
+        let directPolicy = SimpleRouting.makePolicy(
+            appToken: "Safari.app", appName: "Safari",
+            choice: .direct, proxyTarget: "group-sub-1"
+        )
+        XCTAssertEqual(directPolicy.target, "DIRECT")
+        XCTAssertEqual(SimpleRouting.routeChoice(of: directPolicy), .direct)
+
+        var cfg = FlowGateConfig.defaultConfig()
+        cfg.policies = [proxyPolicy, directPolicy]
+        XCTAssertEqual(
+            SimpleRouting.policy(forAppToken: "WeChat.app", in: cfg)?.id,
+            "simple-wechat.app"
+        )
+        // Fallback lookup by process token keeps policies found even if the ID drifted.
+        var drifted = directPolicy
+        drifted.id = "simple-legacy-1"
+        cfg.policies = [drifted]
+        XCTAssertEqual(SimpleRouting.policy(forAppToken: "Safari.app", in: cfg)?.id, "simple-legacy-1")
+        XCTAssertNil(SimpleRouting.policy(forAppToken: "Telegram.app", in: cfg))
+    }
 }
 
 // Baseline-mock: answers networksetup service/proxy/DNS reads and `route -n get`.

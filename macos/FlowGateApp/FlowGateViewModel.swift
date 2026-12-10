@@ -2,8 +2,10 @@ import AppKit
 import Combine
 import FlowGateCore
 import Foundation
+import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
+import UserNotifications
 
 public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     case overview
@@ -56,6 +58,22 @@ public final class FlowGateViewModel: ObservableObject {
     // Navigation & layout
     @Published public var selectedSection: SidebarSection = .overview
     @Published public var timelineExpanded: Bool = true
+
+    /// 专业模式开关（默认关 = 小白模式）。只切换显示层，配置/策略/订阅完全共享。
+    @Published public var proModeEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(proModeEnabled, forKey: Self.proModeDefaultsKey)
+        }
+    }
+    public var isSimpleMode: Bool { !proModeEnabled }
+
+    /// 通知开关：掉线等意外情况时弹一条系统通知。
+    @Published public var notificationsEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(notificationsEnabled, forKey: Self.notificationsDefaultsKey)
+            if notificationsEnabled { requestNotificationAuthorization() }
+        }
+    }
     @Published public var selectedConnectionID: String?
     @Published public var includeClosedConnections: Bool = true
     @Published public var connectionSearchText: String = ""
@@ -118,6 +136,8 @@ public final class FlowGateViewModel: ObservableObject {
     private var hasBootstrapped = false
 
     private static let autoRefreshHoursDefaultsKey = "flowgate.subscriptionAutoRefreshHours"
+    private static let proModeDefaultsKey = "flowgate.proMode"
+    private static let notificationsDefaultsKey = "flowgate.notifyOnDrop"
     public static let defaultAutoRefreshHours = 6
 
     public init(
@@ -146,6 +166,8 @@ public final class FlowGateViewModel: ObservableObject {
         self.subscriptionAutoRefreshHours = UserDefaults.standard
             .object(forKey: Self.autoRefreshHoursDefaultsKey) as? Int
             ?? Self.defaultAutoRefreshHours
+        self.proModeEnabled = UserDefaults.standard.bool(forKey: Self.proModeDefaultsKey)
+        self.notificationsEnabled = UserDefaults.standard.bool(forKey: Self.notificationsDefaultsKey)
     }
 
     // MARK: - Lifecycle
@@ -194,7 +216,7 @@ public final class FlowGateViewModel: ObservableObject {
                         socketPath: userSocketPath,
                         listenAddr: config.engine.localGateway.listenAddr
                     )
-                    showBanner(.warning, "TUN 提权 Helper 未运行，已自动回退至「本地混合网关 (免密码)」模式。")
+                    showBanner(.warning, "「全局接管」需要一次管理员授权，已先用普通模式连上。")
                 }
             } else {
                 config.engine.rpc.socketPath = userSocketPath
@@ -216,10 +238,11 @@ public final class FlowGateViewModel: ObservableObject {
             templates = tpls
             isEngineConnected = true
             startTrafficStream()
+            autoTakeoverSystemProxyIfNeeded()
         } catch {
             isEngineConnected = false
             status = .offline
-            showBanner(.error, "连接核心引擎失败：\(error.localizedDescription)")
+            showBanner(.error, "没连上：\(error.localizedDescription)。点「重新连接」再试一次。")
         }
     }
 
@@ -234,7 +257,7 @@ public final class FlowGateViewModel: ObservableObject {
         isEngineConnected = false
         status = .offline
         connections = []
-        showBanner(.info, "已停止本地引擎并恢复系统代理。")
+        showBanner(.info, "已断开连接，系统代理也恢复了。")
     }
 
     public func shutdownForApplicationExit() {
@@ -278,6 +301,10 @@ public final class FlowGateViewModel: ObservableObject {
                         await MainActor.run {
                             self?.isEngineConnected = false
                             self?.status = .offline
+                            self?.notifyIfEnabled(
+                                title: "FlowGate 掉线了",
+                                body: "连接掉了，打开主窗口点「连接」就能恢复。"
+                            )
                         }
                     }
                     try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -300,7 +327,7 @@ public final class FlowGateViewModel: ObservableObject {
             let hStatus = await helperManager.checkStatus()
             helperStatus = hStatus
             guard hStatus == .installedRunning else {
-                showBanner(.warning, "启用 TUN 全局接管前请先在「设置 → TUN 提权 Helper」中完成一次性授权安装。")
+                showBanner(.warning, "开「全局接管」需要先在设置里做一次管理员授权。")
                 selectedSection = .settings
                 return
             }
@@ -320,9 +347,9 @@ public final class FlowGateViewModel: ObservableObject {
                 try? configStore.save(updated)
                 isEngineConnected = true
                 startTrafficStream()
-                showBanner(.success, "已切换至「TUN 全局接管 (TCP+UDP)」挡位。")
+                showBanner(.success, "已切换到「全局接管」，所有 App 的流量都会走。")
             } catch {
-                showBanner(.error, "切换 TUN 挡位失败：\(error.localizedDescription)")
+                showBanner(.error, "切换全局接管失败：\(error.localizedDescription)")
             }
         } else {
             stopTrafficStream()
@@ -341,9 +368,10 @@ public final class FlowGateViewModel: ObservableObject {
                 config = updated
                 isEngineConnected = true
                 startTrafficStream()
-                showBanner(.success, "已切换至「本地混合网关 (免密码)」挡位。")
+                autoTakeoverSystemProxyIfNeeded()
+                showBanner(.success, "已切换到「普通模式」。")
             } catch {
-                showBanner(.error, "切换本地混合网关失败：\(error.localizedDescription)")
+                showBanner(.error, "切换普通模式失败：\(error.localizedDescription)")
             }
         }
     }
@@ -352,7 +380,7 @@ public final class FlowGateViewModel: ObservableObject {
         if enabled {
             let listenAddr = status.gatewayAddr ?? config.engine.localGateway.listenAddr
             guard let (host, port) = SystemProxyManager.parseHostPort(listenAddr) else {
-                showBanner(.error, "本地网关监听地址格式无效：\(listenAddr)")
+                showBanner(.error, "本地监听地址格式不对：\(listenAddr)")
                 systemProxyEnabled = false
                 return
             }
@@ -361,7 +389,7 @@ public final class FlowGateViewModel: ObservableObject {
             do {
                 try proxyManager.enableLocalGatewayProxy(host: host, port: port)
                 systemProxyEnabled = true
-                showBanner(.success, "已将系统 HTTP/HTTPS/SOCKS 代理指向 \(host):\(port)（退出时自动恢复）。")
+                showBanner(.success, "已让系统流量走 FlowGate（\(host):\(port)），退出时自动恢复。")
             } catch {
                 systemProxyEnabled = false
                 showBanner(.error, error.localizedDescription)
@@ -370,7 +398,7 @@ public final class FlowGateViewModel: ObservableObject {
             do {
                 try proxyManager.restoreOriginalProxies()
                 systemProxyEnabled = false
-                showBanner(.info, "已恢复原有 macOS 系统代理设置。")
+                showBanner(.info, "已恢复原来的系统代理设置。")
             } catch {
                 showBanner(.error, "恢复系统代理时出错：\(error.localizedDescription)")
             }
@@ -380,6 +408,13 @@ public final class FlowGateViewModel: ObservableObject {
     private func disableSystemProxySilently() {
         try? proxyManager.restoreOriginalProxies()
         systemProxyEnabled = false
+    }
+
+    /// 小白模式默认化「系统代理接管」：连上即接管、断开即恢复，用户不该感知开关。
+    /// Pro mode keeps the explicit toggle untouched.
+    private func autoTakeoverSystemProxyIfNeeded() {
+        guard isSimpleMode, status.mode == .localGateway, !systemProxyEnabled else { return }
+        setSystemProxy(enabled: true)
     }
 
     /// Refreshes the pre-takeover baseline snapshot only while FlowGate holds no
@@ -430,7 +465,7 @@ public final class FlowGateViewModel: ObservableObject {
             systemProxyEnabled = false
             isEngineConnected = false
             status = .offline
-            showBanner(.success, "已执行紧急网络恢复：代理接管已解除、残留路由与进程已清理、DNS 缓存已刷新。")
+            showBanner(.success, "已执行紧急网络恢复：代理接管解除、残留路由与进程已清理、DNS 缓存已刷新。")
         } catch {
             showBanner(.error, error.localizedDescription)
         }
@@ -472,7 +507,7 @@ public final class FlowGateViewModel: ObservableObject {
 
     public func applyTemplate(id: String, options: TemplateOptions) async {
         guard isEngineConnected else {
-            showBanner(.warning, "核心引擎未连接，请先启动引擎。")
+            showBanner(.warning, "还没连上，先点页面上的「连接」。")
             return
         }
         do {
@@ -640,7 +675,7 @@ public final class FlowGateViewModel: ObservableObject {
             return nil
         }
         guard isEngineConnected else {
-            showBanner(.warning, "核心引擎未连接，请先启动引擎。")
+            showBanner(.warning, "还没连上，先点页面上的「连接」。")
             return nil
         }
 
@@ -815,7 +850,7 @@ public final class FlowGateViewModel: ObservableObject {
     public func refreshSubscription(id: String, quiet: Bool = false) async {
         guard isEngineConnected else {
             if !quiet {
-                showBanner(.warning, "核心引擎未连接，暂时无法更新。")
+                showBanner(.warning, "还没连上，暂时更新不了。")
             }
             return
         }
@@ -839,7 +874,7 @@ public final class FlowGateViewModel: ObservableObject {
 
     public func deleteSubscription(id: String) async {
         guard isEngineConnected else {
-            showBanner(.warning, "核心引擎未连接，暂时无法删除。")
+            showBanner(.warning, "还没连上，暂时删不掉。")
             return
         }
         do {
@@ -847,7 +882,7 @@ public final class FlowGateViewModel: ObservableObject {
             config = nextCfg
             try? configStore.save(nextCfg)
             status = try await rpcClient.status()
-            showBanner(.info, "已删除该服务及其线路。")
+            showBanner(.info, "已删除这个服务和它带来的线路。")
         } catch {
             showBanner(.error, "删除失败：\(error.localizedDescription)。请稍后重试。")
         }
@@ -855,7 +890,7 @@ public final class FlowGateViewModel: ObservableObject {
 
     public func probeLocalProxies() async {
         guard isEngineConnected else {
-            showBanner(.warning, "核心引擎未连接，无法探测本地代理端口。")
+            showBanner(.warning, "还没连上，扫不了本机代理端口。")
             return
         }
         isProbingLocalProxies = true
@@ -866,12 +901,12 @@ public final class FlowGateViewModel: ObservableObject {
             detectedLocalProxies = found
             hasProbedLocalProxies = true
             if found.isEmpty {
-                showBanner(.info, "未在常见本地端口（7890/7897/1080/10808 等）探测到运行中的其他本地代理。")
+                showBanner(.info, "没在本机常见端口上找到其他运行中的代理。")
             } else {
-                showBanner(.success, "探测到 \(found.count) 个可用本地代理端口，可一键接入 FlowGate。")
+                showBanner(.success, "找到 \(found.count) 个本机代理端口，可以一键接入。")
             }
         } catch {
-            showBanner(.error, "探测本地代理端口失败：\(error.localizedDescription)")
+            showBanner(.error, "扫描本机代理端口失败：\(error.localizedDescription)")
         }
     }
 
@@ -926,7 +961,7 @@ public final class FlowGateViewModel: ObservableObject {
         guard !ids.isEmpty else { return }
         guard isEngineConnected else {
             if !quiet {
-                showBanner(.warning, "核心引擎未运行，暂时无法测速。")
+                showBanner(.warning, "还没连上，暂时测不了速。")
             }
             return
         }
@@ -960,7 +995,7 @@ public final class FlowGateViewModel: ObservableObject {
 
     public func diagnoseTunnel(id: String, probeTarget: String = "1.1.1.1:443") async {
         guard isEngineConnected else {
-            showBanner(.warning, "核心引擎未运行，无法执行通道体检。")
+            showBanner(.warning, "还没连上，暂时做不了检查。")
             return
         }
         diagnosingTunnelIDs.insert(id)
@@ -970,7 +1005,7 @@ public final class FlowGateViewModel: ObservableObject {
             let report = try await rpcClient.diagnoseTunnel(tunnelID: id, probeTarget: probeTarget, timeoutMS: 8000)
             diagnosticReports[id] = report
         } catch {
-            showBanner(.error, "通道体检失败：\(error.localizedDescription)")
+            showBanner(.error, "检查这条线失败：\(error.localizedDescription)")
         }
     }
 
@@ -990,7 +1025,7 @@ public final class FlowGateViewModel: ObservableObject {
 
     public func runExplain(_ flow: FlowMetadata) async {
         guard isEngineConnected else {
-            showBanner(.warning, "核心引擎未运行，无法评估策略轨迹。")
+            showBanner(.warning, "还没连上，暂时评估不了。")
             return
         }
         isExplaining = true
@@ -998,7 +1033,7 @@ public final class FlowGateViewModel: ObservableObject {
         do {
             explainResult = try await rpcClient.explain(flow)
         } catch {
-            showBanner(.error, "策略沙盒评估失败：\(error.localizedDescription)")
+            showBanner(.error, "评估失败：\(error.localizedDescription)")
         }
     }
 
@@ -1129,6 +1164,362 @@ public final class FlowGateViewModel: ObservableObject {
         let nonUDP = config.tunnels.filter { !$0.udpEnabled }
         if nonUDP.isEmpty { return true }
         return nonUDP.allSatisfy(\.quicFastReject)
+    }
+
+    // MARK: - Simple Mode (小白模式)
+
+    /// Whether a proxy route currently exists at all (something other than
+    /// DIRECT/REJECT sits on the default target).
+    public var hasProxyTarget: Bool {
+        config.defaultTarget != "DIRECT" && config.defaultTarget != "REJECT"
+    }
+
+    /// Friendly name of the line currently carrying traffic (「不走代理」 for DIRECT).
+    public var currentLineLabel: String {
+        SimpleCopy.targetLabel(config.defaultTarget, config: config)
+    }
+
+    /// Health-check report for the current pick, when measured.
+    public var currentLineReport: DiagnosticReport? {
+        diagnosticReports[config.defaultTarget]
+    }
+
+    /// Latency of the current pick: the pinned tunnel's report, or the fastest
+    /// healthy member of the active subscription's auto-pick group.
+    public var currentLineLatencyMS: Int64? {
+        if let rep = diagnosticReports[config.defaultTarget], rep.healthy {
+            return rep.totalLatencyMS
+        }
+        if let activeID = activeSubscriptionID {
+            return tunnels(forSubscriptionID: activeID)
+                .compactMap { diagnosticReports[$0.id] }
+                .filter(\.healthy)
+                .map(\.totalLatencyMS)
+                .min()
+        }
+        return nil
+    }
+
+    /// The subscription carrying traffic (for quota/expiry display in simple mode).
+    public var activeSubscription: SubscriptionConfig? {
+        guard let id = activeSubscriptionID else { return nil }
+        return (config.subscriptions ?? []).first(where: { $0.id == id })
+    }
+
+    /// The tunnel currently carrying a service's traffic: the pinned default
+    /// node, or the fastest healthy reported member of its auto-pick group.
+    public func currentTunnel(forSubscriptionID subID: String) -> (tunnel: TunnelConfig?, report: DiagnosticReport?) {
+        let ts = tunnels(forSubscriptionID: subID)
+        if let t = ts.first(where: { $0.id == config.defaultTarget }) {
+            return (t, diagnosticReports[t.id])
+        }
+        guard let sub = (config.subscriptions ?? []).first(where: { $0.id == subID }),
+              sub.groupID == config.defaultTarget else { return (nil, nil) }
+        let best = ts
+            .compactMap { t -> (TunnelConfig, DiagnosticReport)? in
+                guard let r = diagnosticReports[t.id], r.healthy else { return nil }
+                return (t, r)
+            }
+            .sorted { $0.1.totalLatencyMS < $1.1.totalLatencyMS }
+            .first
+        return (best?.0, best?.1)
+    }
+
+    /// Up to `limit` fastest probed lines of a service, for 「换一个」 menus.
+    public struct SimpleNodeChoice: Identifiable, Sendable {
+        public let id: String
+        public let name: String
+        public let latencyMS: Int64
+        public let healthy: Bool
+    }
+
+    public func topNodeChoices(forSubscriptionID subID: String, limit: Int = 5) -> [SimpleNodeChoice] {
+        Array(tunnels(forSubscriptionID: subID)
+            .compactMap { t -> SimpleNodeChoice? in
+                guard let r = diagnosticReports[t.id] else { return nil }
+                return SimpleNodeChoice(id: t.id, name: t.name, latencyMS: r.totalLatencyMS, healthy: r.healthy)
+            }
+            .sorted { a, b in
+                if a.healthy != b.healthy { return a.healthy }
+                return a.latencyMS < b.latencyMS
+            }
+            .prefix(limit))
+    }
+
+    /// Running apps plus any app that already has an explicit simple-mode route
+    /// (so a choice stays visible even after the app quits).
+    public var simpleRoutingApps: [InstalledAppInfo] {
+        var seen = Set<String>()
+        var rows: [InstalledAppInfo] = installedApps.filter(\.isRunning)
+        for app in rows { seen.insert(app.policyMatchToken) }
+        for policy in config.policies where policy.id.hasPrefix(SimpleRouting.policyIDPrefix) {
+            for token in policy.match.processes ?? [] where !seen.contains(token) {
+                seen.insert(token)
+                rows.append(InstalledAppInfo(
+                    id: token,
+                    name: policy.name.replacingOccurrences(of: SimpleRouting.policyNamePrefix, with: ""),
+                    bundleName: token
+                ))
+            }
+        }
+        return rows
+    }
+
+    /// The explicit choice made for an app, nil = 跟着默认走.
+    public func simpleRoute(forAppToken token: String) -> SimpleRouteChoice? {
+        SimpleRouting.policy(forAppToken: token, in: config).map(SimpleRouting.routeChoice)
+    }
+
+    /// Writes (or clears, when `choice` is nil) the two-tier route for an app.
+    /// Everything it writes is an ordinary policy, fully editable in pro mode.
+    public func setSimpleRoute(forApp app: InstalledAppInfo, choice: SimpleRouteChoice?) async {
+        var updated = config
+        let token = app.policyMatchToken
+        if let choice {
+            if choice == .proxy, !hasProxyTarget {
+                showBanner(.warning, "还没有可用线路，先把服务商发你的链接贴进来。")
+                return
+            }
+            let policy = SimpleRouting.makePolicy(
+                appToken: token,
+                appName: app.name,
+                choice: choice,
+                proxyTarget: config.defaultTarget
+            )
+            if let idx = updated.policies.firstIndex(where: { $0.id == policy.id }) {
+                updated.policies[idx] = policy
+            } else {
+                updated.policies.insert(policy, at: 0)
+            }
+            await commitConfig(
+                updated,
+                successMessage: choice == .direct
+                    ? "「\(app.name)」以后不走代理。"
+                    : "「\(app.name)」以后走代理。"
+            )
+        } else {
+            updated.policies.removeAll {
+                $0.id.hasPrefix(SimpleRouting.policyIDPrefix)
+                    && ($0.match.processes ?? []).contains(token)
+            }
+            await commitConfig(updated, successMessage: "「\(app.name)」恢复跟着其他 App 走。")
+        }
+    }
+
+    /// 「出问题了？点我检查一下」: reconnects when offline, otherwise re-probes
+    /// the active service's lines and pins the fastest healthy one.
+    public func runSimpleHealthCheck() async {
+        if !isEngineConnected {
+            await connectOrStartEngine()
+            return
+        }
+        guard let activeID = activeSubscriptionID else {
+            await diagnoseAllTunnels()
+            return
+        }
+        await probeAndSelectFastestNode(subscriptionID: activeID)
+    }
+
+    // MARK: - 一键人话诊断（出问题了？）
+
+    /// Human-language outcome of the simple-mode one-tap check.
+    public struct SimpleDiagnosis: Sendable, Equatable {
+        public enum Fix: Sendable, Equatable {
+            case reconnect
+            case switchLine(tunnelID: String, name: String)
+            case refreshSubscription(subID: String)
+            case pasteLink
+            case none
+        }
+        public var headline: String
+        public var detail: String
+        public var fix: Fix
+        public var fixLabel: String
+    }
+
+    @Published public var simpleDiagnosis: SimpleDiagnosis?
+    @Published public var isSimpleDiagnosing: Bool = false
+
+    /// Runs the one-tap check and produces a jargon-free conclusion plus a
+    /// fix action: reconnect → probe all lines of the active service →
+    /// "卡在认证，建议换到 X" style result.
+    public func runSimpleDiagnosis() async {
+        isSimpleDiagnosing = true
+        simpleDiagnosis = nil
+        defer { isSimpleDiagnosing = false }
+
+        if !isEngineConnected {
+            await connectOrStartEngine()
+            guard isEngineConnected else {
+                simpleDiagnosis = SimpleDiagnosis(
+                    headline: "没连上。",
+                    detail: "引擎没起来，或者连接刚掉了。",
+                    fix: .reconnect,
+                    fixLabel: "重新连接"
+                )
+                return
+            }
+        }
+
+        guard hasProxyTarget || activeSubscriptionID != nil else {
+            simpleDiagnosis = SimpleDiagnosis(
+                headline: "还没有可用线路。",
+                detail: "把机场发你的链接贴到主屏的框里，会自动帮你挑最快的。",
+                fix: .pasteLink,
+                fixLabel: "去贴链接"
+            )
+            return
+        }
+
+        if let activeID = activeSubscriptionID {
+            await diagnoseActiveService(subID: activeID)
+            return
+        }
+
+        // Hand-made tunnel without a subscription: check the current line only.
+        let target = config.defaultTarget
+        await diagnoseTunnel(id: target)
+        if let rep = diagnosticReports[target] {
+            if rep.healthy {
+                simpleDiagnosis = SimpleDiagnosis(
+                    headline: "现在是通的，走的是「\(currentLineLabel)」。",
+                    detail: SimpleCopy.latencyText(rep.totalLatencyMS).map { "当前速度 \($0)。" } ?? "",
+                    fix: .none,
+                    fixLabel: ""
+                )
+            } else {
+                simpleDiagnosis = SimpleDiagnosis(
+                    headline: SimpleCopy.conclusion(for: rep),
+                    detail: "去专业模式的「连通性诊断」能看逐步排查细节。",
+                    fix: .none,
+                    fixLabel: ""
+                )
+            }
+        } else {
+            simpleDiagnosis = SimpleDiagnosis(
+                headline: "检查没跑成，再点一次试试。",
+                detail: "",
+                fix: .none,
+                fixLabel: ""
+            )
+        }
+    }
+
+    private func diagnoseActiveService(subID: String) async {
+        let subTunnels = tunnels(forSubscriptionID: subID)
+        let ids = subTunnels.map(\.id)
+        guard !ids.isEmpty else {
+            simpleDiagnosis = SimpleDiagnosis(
+                headline: "这个服务还没有可用线路。",
+                detail: "更新一下订阅试试，不行就找机场要新链接。",
+                fix: .refreshSubscription(subID: subID),
+                fixLabel: "更新订阅"
+            )
+            return
+        }
+        do {
+            let reports = try await rpcClient.diagnoseAll(
+                tunnelIDs: ids,
+                probeTarget: "1.1.1.1:443",
+                timeoutMS: 6000
+            )
+            for rep in reports {
+                diagnosticReports[rep.tunnelID] = rep
+            }
+            let healthy = reports.filter(\.healthy).sorted { $0.totalLatencyMS < $1.totalLatencyMS }
+            let currentRep = diagnosticReports[config.defaultTarget]
+
+            if let cur = currentRep, cur.healthy {
+                simpleDiagnosis = SimpleDiagnosis(
+                    headline: "现在是通的，走的是「\(currentLineLabel)」。",
+                    detail: SimpleCopy.latencyText(cur.totalLatencyMS)
+                        .map { "当前速度 \($0)。觉得慢可以手动换一条。" } ?? "",
+                    fix: .none,
+                    fixLabel: ""
+                )
+                return
+            }
+
+            if let best = healthy.first,
+               let bestTunnel = subTunnels.first(where: { $0.id == best.tunnelID }) {
+                let reason = currentRep.map { SimpleCopy.conclusion(for: $0) } ?? "当前这条线路不通。"
+                simpleDiagnosis = SimpleDiagnosis(
+                    headline: reason + "建议换到「\(bestTunnel.name)」。",
+                    detail: "测了 \(reports.count) 条线路，\(healthy.count) 条能用，「\(bestTunnel.name)」最快（\(best.totalLatencyMS)ms）。",
+                    fix: .switchLine(tunnelID: best.tunnelID, name: bestTunnel.name),
+                    fixLabel: "换到这条"
+                )
+                return
+            }
+
+            simpleDiagnosis = SimpleDiagnosis(
+                headline: "这个套餐的 \(reports.count) 条线路都连不上。",
+                detail: "可能是套餐到期、链接失效或服务商故障。先更新订阅试试，不行就找机场要新链接。",
+                fix: .refreshSubscription(subID: subID),
+                fixLabel: "更新订阅"
+            )
+        } catch {
+            simpleDiagnosis = SimpleDiagnosis(
+                headline: "检查没跑成，再点一次试试。",
+                detail: error.localizedDescription,
+                fix: .none,
+                fixLabel: ""
+            )
+        }
+    }
+
+    /// Executes the fix attached to the current diagnosis.
+    public func applySimpleDiagnosisFix() async {
+        guard let d = simpleDiagnosis else { return }
+        switch d.fix {
+        case .reconnect:
+            await connectOrStartEngine()
+        case .switchLine(let tunnelID, let name):
+            await setDefaultTarget(tunnelID, label: name)
+        case .refreshSubscription(let subID):
+            await refreshSubscription(id: subID)
+            await probeAndSelectFastestNode(subscriptionID: subID, quiet: true)
+        case .pasteLink, .none:
+            break
+        }
+        simpleDiagnosis = nil
+    }
+
+    // MARK: - Launch at Login & Notifications (simple settings)
+
+    public var launchAtLoginEnabled: Bool {
+        SMAppService.mainApp.status == .enabled
+    }
+
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            objectWillChange.send()
+            showBanner(.success, enabled ? "已开启开机自动启动。" : "已关闭开机自动启动。")
+        } catch {
+            showBanner(.error, "开机自启设置失败：\(error.localizedDescription)")
+        }
+    }
+
+    public func requestNotificationAuthorization() {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    /// Posts a macOS notification when enabled (e.g. an unexpected drop).
+    /// No-ops when the preference is off or we're not running bundled.
+    public func notifyIfEnabled(title: String, body: String) {
+        guard notificationsEnabled, Bundle.main.bundleIdentifier != nil else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        )
     }
 
     public var filteredConnections: [ConnectionSnapshot] {
