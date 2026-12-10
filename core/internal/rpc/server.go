@@ -36,7 +36,11 @@ type Response struct {
 	Error  string `json:"error,omitempty"`
 }
 
-const defaultRPCWriteTimeout = 5 * time.Second
+const (
+	defaultRPCWriteTimeout  = 5 * time.Second
+	maxRPCProbePorts        = 256
+	maxRPCDiagnoseTunnelIDs = 256
+)
 
 // maxUnixSocketPathLen is the usable AF_UNIX sun_path length in bytes (kernel
 // capacity minus the NUL terminator: 103 on macOS, 107 on Linux), matching the
@@ -419,6 +423,9 @@ func (s *Server) dispatch(req Request) Response {
 			Ports []int `json:"ports"`
 		}
 		_ = json.Unmarshal(req.Params, &p)
+		if len(p.Ports) > maxRPCProbePorts {
+			return Response{ID: req.ID, OK: false, Error: fmt.Sprintf("ports 列表过大（最多 %d 项）", maxRPCProbePorts)}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		cands := s.engine.ProbeLocalProxies(ctx, p.Ports)
 		cancel()
@@ -431,6 +438,9 @@ func (s *Server) dispatch(req Request) Response {
 			TimeoutMS   int      `json:"timeout_ms"`
 		}
 		_ = json.Unmarshal(req.Params, &p)
+		if len(p.TunnelIDs) > maxRPCDiagnoseTunnelIDs {
+			return Response{ID: req.ID, OK: false, Error: fmt.Sprintf("tunnel_ids 列表过大（最多 %d 项）", maxRPCDiagnoseTunnelIDs)}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		reports := s.engine.DiagnoseAll(ctx, p.TunnelIDs, p.ProbeTarget, p.TimeoutMS)
 		cancel()

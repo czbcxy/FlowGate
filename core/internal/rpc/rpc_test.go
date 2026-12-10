@@ -552,3 +552,59 @@ proxies:
 		t.Fatalf("expected default_target reset to DIRECT after deletion, got %q", afterDel.DefaultTarget)
 	}
 }
+
+func TestRPCCapsOnProbePortsAndDiagnoseIDs(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "fg-caps-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "fg.sock")
+
+	cfg := config.DefaultConfig()
+	cfg.Engine.LocalGateway.ListenAddr = "127.0.0.1:0"
+	cfg.Engine.RPC.SocketPath = sockPath
+	cfg.ApplyDefaults()
+
+	eng, err := engine.New(cfg)
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	if err := eng.Start(); err != nil {
+		t.Fatalf("engine.Start: %v", err)
+	}
+	defer eng.Close()
+
+	srv, err := NewServer(eng, sockPath, "0660", nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Close()
+
+	client, err := Dial(sockPath)
+	if err != nil {
+		t.Fatalf("rpc.Dial: %v", err)
+	}
+	defer client.Close()
+
+	// probe_local_proxies: >256 ports rejected.
+	bigPorts := make([]int, 300)
+	for i := range bigPorts {
+		bigPorts[i] = 10000 + i
+	}
+	if err := client.Call("probe_local_proxies", map[string]any{"ports": bigPorts}, nil); err == nil || !strings.Contains(err.Error(), "最多 256") {
+		t.Fatalf("probe_local_proxies with 300 ports: err=%v", err)
+	}
+
+	// diagnose_all: >256 tunnel IDs rejected.
+	bigIDs := make([]string, 300)
+	for i := range bigIDs {
+		bigIDs[i] = "n"
+	}
+	if err := client.Call("diagnose_all", map[string]any{"tunnel_ids": bigIDs}, nil); err == nil || !strings.Contains(err.Error(), "最多 256") {
+		t.Fatalf("diagnose_all with 300 ids: err=%v", err)
+	}
+}

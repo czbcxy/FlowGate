@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -25,6 +26,9 @@ type ImportSubscriptionRequest struct {
 	SetAsDefault bool   `json:"set_as_default,omitempty"`
 	UserAgent    string `json:"user_agent,omitempty"`
 }
+
+// maxSubscriptionNodes caps how many tunnels a single subscription import may add.
+const maxSubscriptionNodes = 2000
 
 // SubscriptionImportResult returns the imported subscription metadata, generated tunnels,
 // auto-generated TunnelGroup, unsupported node explanations, and the live reloaded Config.
@@ -265,6 +269,15 @@ func (e *Engine) applySubscriptionPayload(
 ) (*SubscriptionImportResult, error) {
 	groupID := "group-" + subID
 
+	if len(parsed.Tunnels) > maxSubscriptionNodes {
+		parsed.Tunnels = parsed.Tunnels[:maxSubscriptionNodes]
+		parsed.UnsupportedNodes = append(parsed.UnsupportedNodes, config.UnsupportedNode{
+			Name:              "订阅节点过多",
+			Protocol:          "subscription",
+			UnsupportedReason: fmt.Sprintf("订阅节点数超过 %d 个上限，已自动截断", maxSubscriptionNodes),
+		})
+	}
+
 	// Build freshly imported tunnels with deterministic unique IDs scoped to subID.
 	usedIDs := make(map[string]bool, len(cfg.Tunnels))
 	removedOldIDs := make(map[string]bool)
@@ -281,7 +294,7 @@ func (e *Engine) applySubscriptionPayload(
 	imported := make([]config.Tunnel, 0, len(parsed.Tunnels))
 	memberIDs := make([]string, 0, len(parsed.Tunnels))
 	for i, t := range parsed.Tunnels {
-		id := fmt.Sprintf("%s-%02d", subID, i+1)
+		id := stableTunnelID(subID, t)
 		for usedIDs[id] {
 			id += "x"
 		}
@@ -383,6 +396,15 @@ func (e *Engine) applySubscriptionPayload(
 		UnsupportedNodes: parsed.UnsupportedNodes,
 		Config:           e.Config(),
 	}, nil
+}
+
+// stableTunnelID derives a deterministic ID from the node's identity
+// (type + host:port) rather than its position in the subscription list, so a
+// provider-side reorder doesn't remap or silently reset user policies via
+// scrubRemovedTargets.
+func stableTunnelID(subID string, t config.Tunnel) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s", t.Type, strings.ToLower(strings.TrimSpace(t.Address)))))
+	return fmt.Sprintf("%s-%s", subID, hex.EncodeToString(sum[:5]))
 }
 
 func scrubRemovedTargets(cfg *config.Config, removed map[string]bool) {
