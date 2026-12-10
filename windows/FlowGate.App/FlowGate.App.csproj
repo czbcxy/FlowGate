@@ -11,13 +11,21 @@
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <UseWinUI>true</UseWinUI>
     <EnableMsixTooling>true</EnableMsixTooling>
-    <WindowsPackageType>MSIX</WindowsPackageType>
+    <WindowsPackageType Condition="'$(WindowsPackageType)'==''">MSIX</WindowsPackageType>
     <GenerateAppInstallerFile>False</GenerateAppInstallerFile>
     <AppxPackageSigningEnabled>False</AppxPackageSigningEnabled>
-    <GenerateAppxPackageOnBuild>False</GenerateAppxPackageOnBuild>
+    <GenerateAppxPackageOnBuild Condition="'$(GenerateAppxPackageOnBuild)'==''">False</GenerateAppxPackageOnBuild>
+    <AppxBundle Condition="'$(AppxBundle)'==''">Never</AppxBundle>
+    <UapAppxPackageBuildMode Condition="'$(UapAppxPackageBuildMode)'==''">SideloadOnly</UapAppxPackageBuildMode>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <LangVersion>12.0</LangVersion>
+
+    <!-- Bundled Go daemon + official signed Wintun DLL (never committed to git; staged by CI/build into dist/). -->
+    <FlowGateDaemonPath Condition="'$(FlowGateDaemonPath)'=='' and '$(FlowGateBundleBinariesDir)'!=''">$(FlowGateBundleBinariesDir)\flowgated.exe</FlowGateDaemonPath>
+    <FlowGateWintunDllPath Condition="'$(FlowGateWintunDllPath)'=='' and '$(FlowGateBundleBinariesDir)'!=''">$(FlowGateBundleBinariesDir)\wintun.dll</FlowGateWintunDllPath>
+    <FlowGateDaemonPath Condition="'$(FlowGateDaemonPath)'==''">$(MSBuildProjectDirectory)\..\..\dist\flowgated.exe</FlowGateDaemonPath>
+    <FlowGateWintunDllPath Condition="'$(FlowGateWintunDllPath)'==''">$(MSBuildProjectDirectory)\..\..\dist\wintun.dll</FlowGateWintunDllPath>
   </PropertyGroup>
 
   <ItemGroup>
@@ -26,6 +34,22 @@
     <Content Include="Assets\Square150x150Logo.png" />
     <Content Include="Assets\StoreLogo.png" />
     <Content Include="Assets\Wide310x150Logo.png" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('$(FlowGateDaemonPath)')">
+    <Content Include="$(FlowGateDaemonPath)">
+      <Link>Bin\flowgated.exe</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('$(FlowGateWintunDllPath)')">
+    <Content Include="$(FlowGateWintunDllPath)">
+      <Link>Bin\wintun.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
   </ItemGroup>
 
   <ItemGroup>
