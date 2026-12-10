@@ -7,7 +7,6 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"syscall"
 
 	"flowgate.local/core/internal/config"
 	"flowgate.local/core/internal/engine"
@@ -23,9 +22,17 @@ func main() {
 		listenFlag  = flag.String("listen", "", "Override local_gateway listen address (e.g. 127.0.0.1:7890)")
 		socketFlag  = flag.String("socket", "", "Override Unix domain socket RPC path")
 		templateID  = flag.String("template", "", "Initialize from a built-in scenario template ID")
+		serviceFlag = flag.Bool("service", false, "Run under the OS service manager (Windows SCM); reserved for milestone M4")
 		showVersion = flag.Bool("version", false, "Print flowgated version and exit")
 	)
 	flag.Parse()
+
+	if *serviceFlag {
+		if err := runServiceMode(); err != nil {
+			log.Fatalf("flowgated: %v", err)
+		}
+		return
+	}
 
 	if *showVersion {
 		fmt.Printf("flowgated %s (clean-room dual-gear engine)\n", version)
@@ -82,7 +89,7 @@ func main() {
 		version, st.Mode, st.GatewayAddr, st.UtunInterface, rpcSrv.SocketPath())
 
 	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(sigCh, shutdownSignals()...)
 
 	select {
 	case sig := <-sigCh:

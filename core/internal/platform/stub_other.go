@@ -1,6 +1,8 @@
-//go:build !darwin
+//go:build !darwin && !windows
 
-// Platform stubs for non-macOS operating systems (including Windows).
+// Platform stubs for operating systems other than macOS and Windows.
+// Windows has its own per-file skeletons (tun_windows.go, proc_windows.go,
+// binder_windows.go).
 // Future Windows implementation plan:
 //   - TunDevice: Wintun adapter (Apache-2.0 / MIT compatible driver interface)
 //   - ProcessLookup: GetExtendedTcpTable / GetExtendedUdpTable + QueryFullProcessImageNameW

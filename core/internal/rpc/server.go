@@ -1,5 +1,7 @@
-// Package rpc implements FlowGate's local Unix Domain Socket NDJSON control plane
-// with 0660 socket permissions and macOS LOCAL_PEERCRED same-UID peer authentication.
+// Package rpc implements FlowGate's local NDJSON control plane over a per-user
+// IPC endpoint: a Unix Domain Socket with 0660 permissions and LOCAL_PEERCRED
+// same-UID peer authentication on macOS, and a restricted-DACL Named Pipe with
+// client user-SID verification on Windows (see listener_*.go and peer_*.go).
 package rpc
 
 import (
@@ -10,10 +12,8 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"strconv"
 	"sync"
-	"syscall"
 	"time"
 
 	"flowgate.local/core/internal/config"
@@ -42,12 +42,7 @@ const (
 	maxRPCDiagnoseTunnelIDs = 256
 )
 
-// maxUnixSocketPathLen is the usable AF_UNIX sun_path length in bytes (kernel
-// capacity minus the NUL terminator: 103 on macOS, 107 on Linux), matching the
-// Swift FlowGateRPCClient guard. Binding a longer path fails with EINVAL.
-var maxUnixSocketPathLen = len(syscall.RawSockaddrUnix{}.Path) - 1
-
-// Server serves NDJSON RPC commands over a Unix Domain Socket.
+// Server serves NDJSON RPC commands over the platform IPC endpoint.
 type Server struct {
 	engine       *engine.Engine
 	socketPath   string
@@ -104,31 +99,11 @@ func (s *Server) getWriteTimeout() time.Duration {
 	return d
 }
 
-// Start creates the Unix socket with 0660 permissions and begins accepting authenticated peers.
+// Start binds the platform IPC endpoint (see listener_*.go) and begins accepting authenticated peers.
 func (s *Server) Start() error {
-	if len(s.socketPath) > maxUnixSocketPathLen {
-		return fmt.Errorf("rpc: Unix Socket 路径过长（超过 %d 字节）：%s", maxUnixSocketPathLen, s.socketPath)
-	}
-	if err := os.MkdirAll(filepath.Dir(s.socketPath), 0750); err != nil {
-		return fmt.Errorf("rpc: mkdir socket dir: %w", err)
-	}
-	_ = os.Remove(s.socketPath)
-
-	ln, err := net.Listen("unix", s.socketPath)
+	ln, err := s.listenEndpoint()
 	if err != nil {
-		return fmt.Errorf("rpc: listen unix %s: %w", s.socketPath, err)
-	}
-	if err := os.Chmod(s.socketPath, s.socketMode); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(s.socketPath)
-		return fmt.Errorf("rpc: chmod %s %o: %w", s.socketPath, s.socketMode, err)
-	}
-	if os.Geteuid() == 0 {
-		if rawUID := os.Getenv("FLOWGATE_RPC_ALLOWED_UID"); rawUID != "" {
-			if uid, err := strconv.Atoi(rawUID); err == nil && uid > 0 {
-				_ = os.Chown(s.socketPath, uid, -1)
-			}
-		}
+		return err
 	}
 
 	s.mu.Lock()
@@ -141,10 +116,10 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// SocketPath returns the active Unix domain socket path.
+// SocketPath returns the active IPC endpoint address (unix socket path or Named Pipe path).
 func (s *Server) SocketPath() string { return s.socketPath }
 
-// Close shuts down the listener, closes active client sockets, waits for active RPC handlers, and removes the socket file.
+// Close shuts down the listener, closes active client sockets, waits for active RPC handlers, and cleans up the endpoint.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -167,7 +142,7 @@ func (s *Server) Close() error {
 		_ = c.Close()
 	}
 	s.wg.Wait()
-	_ = os.Remove(s.socketPath)
+	s.cleanupEndpoint()
 	return err
 }
 
@@ -472,7 +447,7 @@ func writeNDJSONWithTimeout(conn net.Conn, v any, timeout time.Duration) error {
 	return err
 }
 
-// Client is a lightweight NDJSON Unix Domain Socket client for flowgated RPC.
+// Client is a lightweight NDJSON IPC client for flowgated RPC.
 type Client struct {
 	conn    net.Conn
 	scanner *bufio.Scanner
@@ -480,9 +455,9 @@ type Client struct {
 	seq     int
 }
 
-// Dial connects to a running flowgated Unix Domain Socket.
+// Dial connects to a running flowgated IPC endpoint.
 func Dial(socketPath string) (*Client, error) {
-	conn, err := net.DialTimeout("unix", socketPath, 3*time.Second)
+	conn, err := dialEndpoint(socketPath, 3*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -538,7 +513,7 @@ func (c *Client) Call(method string, params any, out any) error {
 	return nil
 }
 
-// Close closes the underlying Unix socket connection.
+// Close closes the underlying IPC connection.
 func (c *Client) Close() error {
 	return c.conn.Close()
 }

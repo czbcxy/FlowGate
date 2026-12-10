@@ -15,14 +15,15 @@ import (
 // alongside its audited OSI-approved permissive license.
 var dependencyAllowlist = map[string]string{
 	// Direct dependencies
-	"gvisor.dev/gvisor":          "Apache-2.0",
-	"github.com/miekg/dns":       "BSD-3-Clause",
-	"github.com/gorilla/websocket": "BSD-2-Clause",
-	"golang.org/x/crypto":        "BSD-3-Clause",
-	"golang.org/x/net":           "BSD-3-Clause",
-	"golang.org/x/sync":          "BSD-3-Clause",
-	"golang.org/x/sys":           "BSD-3-Clause",
-	"gopkg.in/yaml.v3":           "MIT/Apache-2.0",
+	"gvisor.dev/gvisor":             "Apache-2.0",
+	"github.com/miekg/dns":          "BSD-3-Clause",
+	"github.com/gorilla/websocket":  "BSD-2-Clause",
+	"github.com/Microsoft/go-winio": "MIT",
+	"golang.org/x/crypto":           "BSD-3-Clause",
+	"golang.org/x/net":              "BSD-3-Clause",
+	"golang.org/x/sync":             "BSD-3-Clause",
+	"golang.org/x/sys":              "BSD-3-Clause",
+	"gopkg.in/yaml.v3":              "MIT/Apache-2.0",
 	// Indirect dependencies
 	"github.com/google/btree": "Apache-2.0",
 	"golang.org/x/exp":        "BSD-3-Clause",

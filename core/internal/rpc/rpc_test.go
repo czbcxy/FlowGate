@@ -1,3 +1,7 @@
+//go:build !windows
+
+// These tests exercise the Unix Domain Socket transport, which does not exist
+// on Windows; the Named Pipe transport is covered by listener_windows.go.
 package rpc
 
 import (

@@ -3,6 +3,7 @@ module flowgate.local/core
 go 1.27.4
 
 require (
+	github.com/Microsoft/go-winio v0.6.4
 	github.com/gorilla/websocket v1.5.3
 	github.com/miekg/dns v1.1.74
 	golang.org/x/crypto v0.61.0

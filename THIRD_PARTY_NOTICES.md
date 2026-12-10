@@ -47,6 +47,11 @@ FlowGate is a clean-room original project with zero GPL/AGPL dependencies. The G
 - **Copyright**: Copyright (c) 2006-2011 Kirill Simonov; Copyright (c) 2011-2019 Canonical Ltd.
 - **Usage**: YAML subscription profile (`proxies:`) parsing.
 
+### 9. go-winio (`github.com/Microsoft/go-winio`)
+- **License**: MIT License
+- **Copyright**: Copyright (c) 2015 Microsoft
+- **Usage**: Windows Named Pipe server (`winio.ListenPipe` with restricted SDDL DACL) and client (`winio.DialPipe`) transport for the FlowGate NDJSON RPC control plane, replacing the macOS Unix Domain Socket endpoint.
+
 ---
 
 ## Indirect Dependencies

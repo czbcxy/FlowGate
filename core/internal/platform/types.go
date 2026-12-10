@@ -1,14 +1,12 @@
 // Package platform defines OS-neutral abstractions for virtual TUN devices,
 // socket-to-process attribution, and physical-interface socket binding.
-// macOS implementations reside in *_darwin.go; non-macOS (including Windows)
-// stubs reside in stub_other.go.
+// macOS implementations reside in *_darwin.go, Windows skeletons in
+// *_windows.go, and the remaining OSes fall back to stub_other.go.
 package platform
 
 import (
 	"errors"
 	"net/netip"
-	"path/filepath"
-	"strings"
 	"syscall"
 )
 
@@ -80,17 +78,4 @@ type SocketBinder interface {
 	PrimaryInterface() (name string, index int)
 	IsSelfPID(pid int32) bool
 	Close() error
-}
-
-// ExtractAppBundleName extracts the macOS ".app" bundle name from an executable path
-// (e.g. "/Applications/Cursor.app/Contents/MacOS/Cursor" -> "Cursor.app").
-func ExtractAppBundleName(execPath string) string {
-	cleaned := filepath.Clean(execPath)
-	parts := strings.Split(cleaned, string(filepath.Separator))
-	for _, part := range parts {
-		if strings.HasSuffix(part, ".app") && len(part) > 4 {
-			return part
-		}
-	}
-	return ""
 }
