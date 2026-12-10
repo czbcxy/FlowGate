@@ -16,6 +16,7 @@ public sealed partial class MainWindow : Window
     private CancellationTokenSource? _autoImportDebounceCts;
     private string _lastAutoImportedInput = string.Empty;
     private bool _suppressToggleEvent;
+    private bool _suppressModeEvent;
 
     public MainWindow()
     {
@@ -99,13 +100,18 @@ public sealed partial class MainWindow : Window
         ConnectionStatusText.Text = _viewModel.ConnectionStatusTitle;
         CurrentNodeText.Text = _viewModel.CurrentNodeDisplay;
         LatencyText.Text = _viewModel.LatencyDisplay;
-        SystemProxyText.Text = _viewModel.IsSystemProxyEnabled ? "系统代理：已接管" : "系统代理：未接管";
+        SystemProxyText.Text = _viewModel.ActiveModeDetailDisplay;
         QuotaAndExpireText.Text = _viewModel.QuotaAndExpireDisplay;
 
         _suppressToggleEvent = true;
         MasterConnectionToggle.IsOn = _viewModel.IsConnected;
         MasterConnectionToggle.IsEnabled = _viewModel.IsDaemonConnected && !_viewModel.IsBusy;
         _suppressToggleEvent = false;
+
+        _suppressModeEvent = true;
+        EngineModeComboBox.SelectedIndex = _viewModel.IsTunMode ? 1 : 0;
+        EngineModeComboBox.IsEnabled = !_viewModel.IsBusy;
+        _suppressModeEvent = false;
 
         SwitchNodeButton.IsEnabled = _viewModel.IsDaemonConnected && _viewModel.HasSwitchableNodes && !_viewModel.IsBusy;
         RefreshSubscriptionButton.IsEnabled = _viewModel.IsDaemonConnected && _viewModel.HasActiveSubscription && !_viewModel.IsImportingSubscription;
@@ -202,6 +208,21 @@ public sealed partial class MainWindow : Window
             return;
         }
         await _viewModel.ToggleConnectionAsync(MasterConnectionToggle.IsOn, _lifecycleCts.Token);
+        RefreshUi();
+    }
+
+    private async void EngineModeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressModeEvent)
+        {
+            return;
+        }
+        var targetMode = (EngineModeComboBox.SelectedItem as ComboBoxItem)?.Tag as string;
+        if (string.IsNullOrWhiteSpace(targetMode))
+        {
+            return;
+        }
+        await _viewModel.SwitchEngineModeAsync(targetMode, _lifecycleCts.Token);
         RefreshUi();
     }
 

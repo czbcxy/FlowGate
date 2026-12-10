@@ -72,6 +72,166 @@ public interface IServiceControlBackend
 }
 
 /// <summary>
+/// Pure validation and command-line builders for registering FlowGateDaemon
+/// with Windows SCM, strictly aligned with Go's flowgated -service -allowed-sid
+/// contract (core/internal/config/sid.go &amp; core/cmd/flowgated/service_windows.go).
+/// </summary>
+public static class ServiceCommandBuilder
+{
+    private const ulong MaxSidAuthority = (1UL << 48) - 1;
+    private const int MaxSidSubAuthorities = 15;
+
+    private static readonly HashSet<string> BroadWellKnownSids = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "S-1-0-0",      // Null SID
+        "S-1-1-0",      // Everyone
+        "S-1-5-7",      // Anonymous Logon
+        "S-1-5-11",     // Authenticated Users
+        "S-1-5-32-545", // Builtin Users
+        "S-1-5-32-546", // Builtin Guests
+    };
+
+    /// <summary>
+    /// Validates a Windows user SID intended for -allowed-sid authorization.
+    /// Rejects empty values, wildcards, SDDL abbreviations/injection characters,
+    /// and broad well-known group SIDs (Everyone, Authenticated Users, etc.).
+    /// </summary>
+    public static bool TryValidateAllowedUserSid(string? rawSid, out string canonicalSid, out string? error)
+    {
+        canonicalSid = string.Empty;
+        error = null;
+
+        if (string.IsNullOrWhiteSpace(rawSid))
+        {
+            error = "用户 SID 不能为空。";
+            return false;
+        }
+
+        var upper = rawSid.Trim().ToUpperInvariant();
+        var parts = upper.Split('-');
+        if (parts.Length < 4 || parts[0] != "S" || parts[1] != "1")
+        {
+            error = $"无效的 Windows SID：{rawSid}（应以 S-1- 开头）。";
+            return false;
+        }
+
+        var subCount = parts.Length - 3;
+        if (subCount > MaxSidSubAuthorities)
+        {
+            error = $"无效的 Windows SID：{rawSid}（子权限段超过 {MaxSidSubAuthorities}）。";
+            return false;
+        }
+
+        if (!IsCanonicalDecimal(parts[2]) || !ulong.TryParse(parts[2], out var auth) || auth > MaxSidAuthority)
+        {
+            error = $"无效的 Windows SID 标识权限段：{rawSid}。";
+            return false;
+        }
+
+        for (var i = 3; i < parts.Length; i++)
+        {
+            if (!IsCanonicalDecimal(parts[i]) || !uint.TryParse(parts[i], out _))
+            {
+                error = $"无效的 Windows SID 子权限段：{rawSid}。";
+                return false;
+            }
+        }
+
+        if (BroadWellKnownSids.Contains(upper))
+        {
+            error = $"出于最小权限安全要求，禁止使用通配/宽泛组 SID：{upper}。";
+            return false;
+        }
+
+        canonicalSid = upper;
+        return true;
+    }
+
+    /// <summary>
+    /// Builds the Windows service binPath command line:
+    /// "C:\...\flowgated.exe" -service -allowed-sid &lt;UserSID&gt; [-config "..."]
+    /// </summary>
+    public static string BuildServiceBinPath(string daemonExecutablePath, string allowedUserSid, string? configPath = null)
+    {
+        if (string.IsNullOrWhiteSpace(daemonExecutablePath))
+        {
+            throw new ArgumentException("Daemon executable path must not be empty.", nameof(daemonExecutablePath));
+        }
+        var exe = daemonExecutablePath.Trim();
+        if (exe.IndexOfAny(['"', '\r', '\n', '\0']) >= 0)
+        {
+            throw new ArgumentException("Daemon executable path contains illegal characters.", nameof(daemonExecutablePath));
+        }
+
+        if (!TryValidateAllowedUserSid(allowedUserSid, out var canonicalSid, out var sidError))
+        {
+            throw new ArgumentException(sidError ?? $"Invalid Windows SID: {allowedUserSid}", nameof(allowedUserSid));
+        }
+
+        var binPath = $"\"{exe}\" -service -allowed-sid {canonicalSid}";
+        if (!string.IsNullOrWhiteSpace(configPath))
+        {
+            var cfg = configPath.Trim();
+            if (cfg.IndexOfAny(['"', '\r', '\n', '\0']) >= 0)
+            {
+                throw new ArgumentException("Config path contains illegal characters.", nameof(configPath));
+            }
+            binPath += $" -config \"{cfg}\"";
+        }
+        return binPath;
+    }
+
+    /// <summary>
+    /// Builds the elevated cmd.exe /c command that creates (or updates via sc config
+    /// if already registered), configures crash-restart failure actions, and starts
+    /// the FlowGateDaemon service.
+    /// </summary>
+    public static string BuildInstallAndStartCmdArguments(
+        string serviceName,
+        string daemonExecutablePath,
+        string allowedUserSid,
+        string? configPath = null)
+    {
+        if (string.IsNullOrWhiteSpace(serviceName) || serviceName.IndexOfAny(['"', '&', '|', ';', '\r', '\n']) >= 0)
+        {
+            throw new ArgumentException($"Invalid Windows service name: {serviceName}", nameof(serviceName));
+        }
+        var binPath = BuildServiceBinPath(daemonExecutablePath, allowedUserSid, configPath);
+        var escapedBinPath = binPath.Replace("\"", "\\\"");
+        return $"/c (sc.exe create \"{serviceName}\" binPath= \"{escapedBinPath}\" start= auto DisplayName= \"FlowGate Network Service\" || sc.exe config \"{serviceName}\" binPath= \"{escapedBinPath}\" start= auto DisplayName= \"FlowGate Network Service\") && sc.exe failure \"{serviceName}\" reset= 86400 actions= restart/5000/restart/10000/\"\"/0 && sc.exe start \"{serviceName}\"";
+    }
+
+    /// <summary>
+    /// Resolves the expected wintun.dll path alongside flowgated.exe.
+    /// </summary>
+    public static string ResolveSiblingWintunDllPath(string daemonExecutablePath)
+    {
+        var dir = Path.GetDirectoryName(daemonExecutablePath);
+        return string.IsNullOrEmpty(dir) ? "wintun.dll" : Path.Combine(dir, "wintun.dll");
+    }
+
+    private static bool IsCanonicalDecimal(string segment)
+    {
+        if (segment.Length == 0)
+        {
+            return false;
+        }
+        if (segment.Length > 1 && segment[0] == '0')
+        {
+            return false;
+        }
+        foreach (var ch in segment)
+        {
+            if (ch < '0' || ch > '9')
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+/// <summary>
 /// Route A Windows Service &amp; UAC elevation state machine for FlowGateDaemon.
 /// Guarantees every missing-service, access-denied, UAC-cancelled, or SCM failure
 /// surfaces an explicit actionable state and never fails silently.
@@ -84,6 +244,7 @@ public sealed class DaemonServiceCoordinator
     private readonly string _serviceName;
     private readonly Func<string?> _resolveDaemonExecutablePath;
     private readonly Func<string?> _resolveCurrentUserSid;
+    private readonly Func<string, bool> _fileExists;
 
     public DaemonServiceSnapshot Current { get; private set; }
 
@@ -93,13 +254,49 @@ public sealed class DaemonServiceCoordinator
         IServiceControlBackend? backend = null,
         string serviceName = DefaultServiceName,
         Func<string?>? resolveDaemonExecutablePath = null,
-        Func<string?>? resolveCurrentUserSid = null)
+        Func<string?>? resolveCurrentUserSid = null,
+        Func<string, bool>? fileExists = null)
     {
         _backend = backend ?? new WindowsServiceControlBackend();
         _serviceName = string.IsNullOrWhiteSpace(serviceName) ? DefaultServiceName : serviceName;
         _resolveDaemonExecutablePath = resolveDaemonExecutablePath ?? ResolveDefaultDaemonExecutablePath;
         _resolveCurrentUserSid = resolveCurrentUserSid ?? ResolveDefaultCurrentUserSid;
+        _fileExists = fileExists ?? File.Exists;
         Current = BuildSnapshot(DaemonServiceState.Unknown, null);
+    }
+
+    public string? ResolveDaemonExecutablePath() => _resolveDaemonExecutablePath();
+
+    public string? ResolveWintunDllPath()
+    {
+        var daemonPath = _resolveDaemonExecutablePath();
+        if (string.IsNullOrWhiteSpace(daemonPath))
+        {
+            return null;
+        }
+        return ServiceCommandBuilder.ResolveSiblingWintunDllPath(daemonPath);
+    }
+
+    public bool IsWintunAvailable() => ValidateWintunReady() is null;
+
+    /// <summary>
+    /// Validates that both flowgated.exe and its sibling wintun.dll exist before
+    /// attempting to enter Gear 2 (utun_tun) mode. Returns null when ready, or an
+    /// actionable user-facing error message when either binary is missing.
+    /// </summary>
+    public string? ValidateWintunReady()
+    {
+        var daemonPath = _resolveDaemonExecutablePath();
+        if (string.IsNullOrWhiteSpace(daemonPath))
+        {
+            return "未找到核心程序 flowgated.exe，请重新安装 FlowGate 或将其放到应用目录后重试。";
+        }
+        var wintunPath = ServiceCommandBuilder.ResolveSiblingWintunDllPath(daemonPath);
+        if (!_fileExists(wintunPath))
+        {
+            return $"未在 flowgated.exe 同目录找到 wintun.dll（期望路径：{wintunPath}），请放置官方签名的 wintun.dll 后再开启全局 TUN 模式。";
+        }
+        return null;
     }
 
     public async Task<DaemonServiceSnapshot> RefreshStateAsync(CancellationToken cancellationToken = default)
@@ -137,12 +334,25 @@ public sealed class DaemonServiceCoordinator
                 "未找到核心程序 flowgated.exe，请重新安装 FlowGate 或将其放到应用目录后重试。"));
         }
 
+        var rawSid = _resolveCurrentUserSid();
+        string? validatedSid = null;
+        if (!string.IsNullOrWhiteSpace(rawSid))
+        {
+            if (!ServiceCommandBuilder.TryValidateAllowedUserSid(rawSid, out var canonicalSid, out var sidError))
+            {
+                return SetSnapshot(BuildSnapshot(
+                    DaemonServiceState.Failed,
+                    $"当前用户 SID 校验失败，已中止服务安装：{sidError}"));
+            }
+            validatedSid = canonicalSid;
+        }
+
         SetSnapshot(BuildSnapshot(DaemonServiceState.Starting, "正在请求管理员权限以安装并启动 FlowGateDaemon 服务..."));
         var result = await _backend.RunElevatedActionAsync(
             ElevatedServiceAction.InstallAndStart,
             _serviceName,
             daemonPath,
-            _resolveCurrentUserSid(),
+            validatedSid,
             cancellationToken).ConfigureAwait(false);
 
         return await HandleElevatedResultAsync(result, "安装并启动服务", cancellationToken).ConfigureAwait(false);
@@ -213,7 +423,7 @@ public sealed class DaemonServiceCoordinator
             State: DaemonServiceState.Running,
             RequiresBanner: false,
             Headline: "后台服务运行正常",
-            DetailMessage: detail ?? $"{_serviceName} 服务已运行，可以通过本机命名管道连接。",
+            DetailMessage: detail ?? $"{_serviceName} 服务已运行，可通过本机命名管道免 UAC 切换本地代理与全局 TUN 模式。",
             PrimaryActionLabel: "刷新状态",
             CanInstallOrStart: false,
             CanStop: true,
@@ -223,7 +433,7 @@ public sealed class DaemonServiceCoordinator
             State: DaemonServiceState.NotInstalled,
             RequiresBanner: true,
             Headline: "需要先安装 FlowGate 后台服务",
-            DetailMessage: detail ?? $"未检测到 {_serviceName} Windows 服务。首次使用需要一次管理员权限（UAC）完成安装并启动。",
+            DetailMessage: detail ?? $"未检测到 {_serviceName} Windows 服务。一挡本地代理可免提权运行；启用二挡全局 TUN 模式需一次性管理员权限（UAC）安装并启动服务。",
             PrimaryActionLabel: "以管理员权限安装并启动服务",
             CanInstallOrStart: true,
             CanStop: false,
@@ -233,7 +443,7 @@ public sealed class DaemonServiceCoordinator
             State: DaemonServiceState.Stopped,
             RequiresBanner: true,
             Headline: "FlowGate 后台服务未启动",
-            DetailMessage: detail ?? $"{_serviceName} 服务当前已停止，需要启动后才能接管流量。",
+            DetailMessage: detail ?? $"{_serviceName} 服务当前已停止，需要启动后才能使用全局 TUN 模式。",
             PrimaryActionLabel: "以管理员权限启动服务",
             CanInstallOrStart: true,
             CanStop: false,
@@ -409,13 +619,17 @@ public sealed class WindowsServiceControlBackend : IServiceControlBackend
         switch (action)
         {
             case ElevatedServiceAction.InstallAndStart:
-                var binPath = $"\"{daemonExecutablePath}\" -service";
-                if (!string.IsNullOrWhiteSpace(allowedUserSid))
+                if (!ServiceCommandBuilder.TryValidateAllowedUserSid(allowedUserSid, out var canonicalSid, out var sidError))
                 {
-                    binPath += $" -allowed-sid {allowedUserSid}";
+                    return new ElevatedActionResult(
+                        ElevatedActionOutcome.Failed,
+                        sidError ?? "无法获取当前 Windows 用户 SID，无法安全注册服务命名管道权限。");
                 }
                 fileName = "cmd.exe";
-                arguments = $"/c sc.exe create \"{serviceName}\" binPath= \"{binPath.Replace("\"", "\\\"")}\" start= auto DisplayName= \"FlowGate Network Service\" & sc.exe start \"{serviceName}\"";
+                arguments = ServiceCommandBuilder.BuildInstallAndStartCmdArguments(
+                    serviceName,
+                    daemonExecutablePath!,
+                    canonicalSid);
                 break;
 
             case ElevatedServiceAction.Start:
