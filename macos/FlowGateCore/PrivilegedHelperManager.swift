@@ -145,7 +145,7 @@ public final class PrivilegedHelperManager: Sendable {
         if let sourceConfigFile, FileManager.default.fileExists(atPath: sourceConfigFile.path) {
             lines.append("cp \(shellQuote(sourceConfigFile.path)) \(dstCfg)")
             lines.append("chown root:wheel \(dstCfg)")
-            lines.append("chmod 644 \(dstCfg)")
+            lines.append("chmod 640 \(dstCfg)")
         }
 
         lines.append("echo \(shellQuote(plistBase64)) | base64 -D > \(dstPlist)")

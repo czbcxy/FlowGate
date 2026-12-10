@@ -523,6 +523,144 @@ func TestVLESSTLSAndWSEndToEnd(t *testing.T) {
 	}
 }
 
+// Regression test for the VLESS UDP first-datagram misalignment: the server
+// response header (version + addons) must be consumed before the first
+// [u16 len][payload] frame, identical to the TCP path's lazy consumption.
+func TestVLESSUDPEndToEnd(t *testing.T) {
+	const uuidStr = "12345678-9abc-def0-1234-56789abcdef0"
+	wantUUID, _ := config.ParseUUID(uuidStr)
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	gotTargetCh := make(chan Addr, 1)
+	srvErrCh := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			srvErrCh <- err
+			return
+		}
+		defer conn.Close()
+
+		// Parse request header: ver || uuid || addonsLen || cmd || port || atyp || addr.
+		var ver [1]byte
+		var uid [16]byte
+		var addonsLen [1]byte
+		var cmdPortAtyp [4]byte
+		if _, err := io.ReadFull(conn, ver[:]); err != nil || ver[0] != 0x00 {
+			srvErrCh <- fmt.Errorf("ver read: %v ver=%x", err, ver[0])
+			return
+		}
+		if _, err := io.ReadFull(conn, uid[:]); err != nil || uid != wantUUID {
+			srvErrCh <- fmt.Errorf("uid read: %v uid=%x", err, uid)
+			return
+		}
+		if _, err := io.ReadFull(conn, addonsLen[:]); err != nil {
+			srvErrCh <- fmt.Errorf("addonsLen read: %v", err)
+			return
+		}
+		if addonsLen[0] > 0 {
+			_, _ = io.ReadFull(conn, make([]byte, addonsLen[0]))
+		}
+		if _, err := io.ReadFull(conn, cmdPortAtyp[:]); err != nil || cmdPortAtyp[0] != vlessCmdUDP {
+			srvErrCh <- fmt.Errorf("cmd read: %v cmdPortAtyp=%x", err, cmdPortAtyp)
+			return
+		}
+		port := binary.BigEndian.Uint16(cmdPortAtyp[1:3])
+		var host string
+		switch cmdPortAtyp[3] {
+		case vlessAtypIPv4:
+			var b [4]byte
+			_, _ = io.ReadFull(conn, b[:])
+			host = netip.AddrFrom4(b).String()
+		case vlessAtypDomain:
+			var dl [1]byte
+			_, _ = io.ReadFull(conn, dl[:])
+			db := make([]byte, dl[0])
+			_, _ = io.ReadFull(conn, db)
+			host = string(db)
+		}
+		gotTargetCh <- Addr{Host: host, Port: port}
+
+		// Read the client's first UDP frame [u16 len][payload].
+		var lb [2]byte
+		if _, err := io.ReadFull(conn, lb[:]); err != nil {
+			srvErrCh <- fmt.Errorf("frame len read: %v", err)
+			return
+		}
+		payload := make([]byte, int(binary.BigEndian.Uint16(lb[:])))
+		if _, err := io.ReadFull(conn, payload); err != nil {
+			srvErrCh <- fmt.Errorf("frame payload read: %v", err)
+			return
+		}
+
+		// Reply: response header with NON-zero addons (0x00 || 0x02 || 2 addon bytes)
+		// followed by the echo datagram frame.
+		reply := append([]byte("vless-udp-ack:"), payload...)
+		var out bytes.Buffer
+		out.Write([]byte{0x00, 0x02, 0xAA, 0xBB})
+		var rb [2]byte
+		binary.BigEndian.PutUint16(rb[:], uint16(len(reply)))
+		out.Write(rb[:])
+		out.Write(reply)
+		_, _ = conn.Write(out.Bytes())
+		srvErrCh <- nil
+	}()
+
+	direct := NewDirectDialer("DIRECT", nil, 3*time.Second)
+	d, err := NewVLESSDialer(
+		"vl-udp",
+		ln.Addr().String(),
+		uuidStr,
+		config.TLSConfig{},
+		nil,
+		true,
+		false,
+		3*time.Second,
+		direct,
+	)
+	if err != nil {
+		t.Fatalf("NewVLESSDialer: %v", err)
+	}
+
+	dst := Addr{Host: "8.8.8.8", IP: netip.MustParseAddr("8.8.8.8"), Port: 53}
+	uc, err := d.DialUDP(context.Background(), dst)
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer uc.Close()
+	_ = uc.SetDeadline(time.Now().Add(3 * time.Second))
+
+	if _, err := uc.WriteToAddr([]byte("dns-query"), dst); err != nil {
+		t.Fatalf("WriteToAddr: %v", err)
+	}
+	buf := make([]byte, 256)
+	n, src, err := uc.ReadFromAddr(buf)
+	if err != nil {
+		select {
+		case srvErr := <-srvErrCh:
+			t.Fatalf("ReadFromAddr: %v (server: %v)", err, srvErr)
+		default:
+			t.Fatalf("ReadFromAddr: %v", err)
+		}
+	}
+	if string(buf[:n]) != "vless-udp-ack:dns-query" {
+		t.Fatalf("unexpected udp reply %q", string(buf[:n]))
+	}
+	if src.Host != "8.8.8.8" || src.Port != 53 {
+		t.Fatalf("unexpected udp src %+v", src)
+	}
+
+	gotTarget := <-gotTargetCh
+	if gotTarget.Host != dst.Host || gotTarget.Port != dst.Port {
+		t.Fatalf("server decoded target %+v, want %+v", gotTarget, dst)
+	}
+}
+
 func TestVMessAEADEndToEnd(t *testing.T) {
 	const uuidStr = "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
 	uid, _ := config.ParseUUID(uuidStr)

@@ -1602,6 +1602,8 @@ public final class FlowGateConfigStore: Sendable {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let data = try FlowGateJSON.makeEncoder(prettyPrinted: true).encode(config)
         try data.write(to: configURL, options: [.atomic])
+        // config.json contains node credentials (passwords/UUIDs): owner-only 0600.
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
     }
 
     public func decodeAndValidate(data: Data) throws -> FlowGateConfig {

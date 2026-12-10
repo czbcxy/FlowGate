@@ -79,6 +79,22 @@ final class FlowGateUnitTests: XCTestCase {
         XCTAssertThrowsError(try store.validate(emptyTarget))
     }
 
+    // P1 regression test: config.json carries node credentials and must be
+    // written with owner-only 0600 permissions (atomic write defaults to 0644).
+    func testConfigStoreSaveWritesOwnerOnlyPermissions() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("fg-perm-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let configURL = tempDir.appendingPathComponent("config.json")
+        let store = FlowGateConfigStore(configURL: configURL)
+        try store.save(FlowGateConfig.defaultConfig(socketPath: "/tmp/fg-perm.sock"))
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: configURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        XCTAssertEqual(perms & 0o777, 0o600, "config.json must be owner-only 0600")
+    }
+
     func testRFC3339NanoDateParsing() {
         XCTAssertNotNil(FlowGateJSON.parseRFC3339Date("2026-12-10T14:11:26Z"))
         XCTAssertNotNil(FlowGateJSON.parseRFC3339Date("2026-12-10T14:11:26.123456+08:00"))
@@ -286,6 +302,32 @@ final class FlowGateUnitTests: XCTestCase {
         let uninstallCmd = helperMgr.buildUninstallShellCommand()
         XCTAssertTrue(uninstallCmd.contains("launchctl bootout system/local.flowgate.daemon"))
         XCTAssertTrue(uninstallCmd.contains("rm -f"))
+    }
+
+    // P1 regression test: the installed helper config carries every node's
+    // password/UUID, so it must not be world-readable (was chmod 644).
+    func testPrivilegedHelperInstallCommandRestrictsConfigPermissions() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("fg-helper-cfg-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let helperMgr = PrivilegedHelperManager(
+            helperBinaryPath: tempDir.appendingPathComponent("local.flowgate.daemon").path,
+            launchDaemonPlistPath: tempDir.appendingPathComponent("local.flowgate.daemon.plist").path,
+            helperSocketPath: tempDir.appendingPathComponent("flowgate.sock").path,
+            helperConfigPath: tempDir.appendingPathComponent("config.json").path
+        )
+        let srcCfg = tempDir.appendingPathComponent("src-config.json")
+        try Data("{}".utf8).write(to: srcCfg)
+
+        let installCmd = helperMgr.buildInstallShellCommand(
+            sourceDaemonBinary: tempDir.appendingPathComponent("flowgated"),
+            sourceConfigFile: srcCfg,
+            allowedUID: 501
+        )
+        let quotedCfg = "'\(helperMgr.helperConfigPath)'"
+        XCTAssertTrue(installCmd.contains("chmod 640 \(quotedCfg)"))
+        XCTAssertFalse(installCmd.contains("chmod 644 \(quotedCfg)"))
     }
 
     func testPrivilegedHelperStatusNotInstalled() async {
