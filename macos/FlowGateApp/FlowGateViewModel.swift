@@ -18,7 +18,7 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Sendable {
     public var title: String {
         switch self {
         case .overview: return "概览"
-        case .subscriptions: return "订阅"
+        case .subscriptions: return "连接"
         case .policies: return "流向策略"
         case .tunnels: return "出口通道"
         case .diagnostics: return "连通性诊断"
@@ -81,6 +81,16 @@ public final class FlowGateViewModel: ObservableObject {
     @Published public var detectedLocalProxies: [LocalProxyCandidate] = []
     @Published public var hasProbedLocalProxies: Bool = false
     @Published public var isBatchDiagnosing: Bool = false
+    @Published public var autoProbingSubscriptionIDs: Set<String> = []
+
+    /// User-adjustable subscription auto-refresh interval in hours (default 6).
+    /// A provider-supplied Profile-Update-Interval wins per feed when present.
+    @Published public var subscriptionAutoRefreshHours: Int {
+        didSet {
+            subscriptionAutoRefreshHours = min(168, max(1, subscriptionAutoRefreshHours))
+            UserDefaults.standard.set(subscriptionAutoRefreshHours, forKey: Self.autoRefreshHoursDefaultsKey)
+        }
+    }
 
     // System integrations
     @Published public var installedApps: [InstalledAppInfo] = []
@@ -103,7 +113,12 @@ public final class FlowGateViewModel: ObservableObject {
     private let userSocketPath: String
 
     private var streamTask: Task<Void, Never>?
+    private var autoMaintenanceTask: Task<Void, Never>?
+    private var lastAutoProbeAt: Date = .distantPast
     private var hasBootstrapped = false
+
+    private static let autoRefreshHoursDefaultsKey = "flowgate.subscriptionAutoRefreshHours"
+    public static let defaultAutoRefreshHours = 6
 
     public init(
         configStore: FlowGateConfigStore = FlowGateConfigStore(),
@@ -128,6 +143,9 @@ public final class FlowGateViewModel: ObservableObject {
         self.config = initialConfig
         self.rpcClient = FlowGateRPCClient(socketPath: userSocketPath)
         self.systemProxyEnabled = proxyManager.isSystemProxyManaged
+        self.subscriptionAutoRefreshHours = UserDefaults.standard
+            .object(forKey: Self.autoRefreshHoursDefaultsKey) as? Int
+            ?? Self.defaultAutoRefreshHours
     }
 
     // MARK: - Lifecycle
@@ -150,6 +168,7 @@ public final class FlowGateViewModel: ObservableObject {
         await refreshInstalledApps()
         await refreshHelperStatus()
         await connectOrStartEngine()
+        startSubscriptionAutoMaintenance()
     }
 
     public func connectOrStartEngine() async {
@@ -220,6 +239,7 @@ public final class FlowGateViewModel: ObservableObject {
 
     public func shutdownForApplicationExit() {
         stopTrafficStream()
+        autoMaintenanceTask?.cancel()
         if proxyManager.isSystemProxyManaged {
             try? proxyManager.restoreOriginalProxies()
         }
@@ -607,20 +627,21 @@ public final class FlowGateViewModel: ObservableObject {
 
     // MARK: - Subscription Import, Refresh, Local Probe & Batch Testing
 
+    @discardableResult
     public func importSubscription(
         input: String,
         name: String = "",
         strategy: GroupStrategy = .lowestRTT,
         setAsDefault: Bool = true
-    ) async -> Bool {
+    ) async -> SubscriptionImportResult? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            showBanner(.warning, "请先粘贴订阅链接（https://...）或节点分享链接。")
-            return false
+            showBanner(.warning, "先把服务商发你的链接贴进来。")
+            return nil
         }
         guard isEngineConnected else {
             showBanner(.warning, "核心引擎未连接，请先启动引擎。")
-            return false
+            return nil
         }
 
         isImportingSubscription = true
@@ -648,24 +669,154 @@ public final class FlowGateViewModel: ObservableObject {
             try? configStore.save(res.config)
             status = try await rpcClient.status()
 
-            var msg = "已导入订阅「\(res.subscription.name)」：共 \(res.subscription.supportedCount) 个可用节点"
+            var msg = "已导入「\(res.subscription.name)」：\(res.subscription.supportedCount) 条线路可用"
             if res.subscription.unsupportedCount > 0 {
-                msg += "（另有 \(res.subscription.unsupportedCount) 个未内置协议节点已标注）"
+                msg += "（另有 \(res.subscription.unsupportedCount) 条暂不支持的线路已保留）"
             }
-            if let grp = res.group {
-                msg += "，已生成通道组「\(grp.name)」。"
+            if res.group != nil {
+                msg += "，已开启自动选最快。"
             }
             showBanner(.success, msg)
-            return true
+            return res
         } catch {
-            showBanner(.error, "导入订阅失败：\(error.localizedDescription)")
-            return false
+            showBanner(.error, "导入失败：\(error.localizedDescription)。请确认链接没有过期再试一次。")
+            return nil
         }
     }
 
-    public func refreshSubscription(id: String) async {
+    /// One-touch import used by the simplified subscription page: auto-name,
+    /// lowest-RTT group as default exit, then a background probe that pins the
+    /// fastest healthy node and reports "N 节点 M 可用" in the status card.
+    public func importSubscriptionAuto(
+        input: String,
+        name: String = "",
+        strategy: GroupStrategy = .lowestRTT,
+        setAsDefault: Bool = true
+    ) async -> Bool {
+        guard let res = await importSubscription(
+            input: input,
+            name: name,
+            strategy: strategy,
+            setAsDefault: setAsDefault
+        ) else {
+            return false
+        }
+        if setAsDefault {
+            let subID = res.subscription.id
+            Task { await self.probeAndSelectFastestNode(subscriptionID: subID) }
+        }
+        return true
+    }
+
+    /// Probes a subscription's nodes in the background and pins the fastest
+    /// healthy node as the current connection. Reused by the status card's
+    /// 「换一个」 fix-up and by post-import auto-selection. In `quiet` mode no
+    /// banner is shown and an already-healthy current pick is left untouched.
+    public func probeAndSelectFastestNode(subscriptionID subID: String, quiet: Bool = false) async {
+        let subTunnels = tunnels(forSubscriptionID: subID)
+        guard !subTunnels.isEmpty, isEngineConnected else { return }
+        let subName = (config.subscriptions ?? []).first(where: { $0.id == subID })?.name ?? "当前服务"
+
+        autoProbingSubscriptionIDs.insert(subID)
+        defer { autoProbingSubscriptionIDs.remove(subID) }
+
+        do {
+            let reports = try await rpcClient.diagnoseAll(
+                tunnelIDs: subTunnels.map(\.id),
+                probeTarget: "1.1.1.1:443",
+                timeoutMS: 6000
+            )
+            for rep in reports {
+                diagnosticReports[rep.tunnelID] = rep
+            }
+            let healthy = reports.filter(\.healthy).sorted { $0.totalLatencyMS < $1.totalLatencyMS }
+            guard let best = healthy.first,
+                  let bestTunnel = subTunnels.first(where: { $0.id == best.tunnelID }) else {
+                if !quiet {
+                    showBanner(.warning, "「\(subName)」的 \(reports.count) 条线路暂时都连不上，请确认服务商链接没过期，或稍后点「换一个」重试。")
+                }
+                return
+            }
+            if best.tunnelID == config.defaultTarget {
+                if !quiet {
+                    showBanner(.info, "当前线路「\(bestTunnel.name)」已是最快（\(best.totalLatencyMS)ms）。")
+                }
+                return
+            }
+            if quiet, diagnosticReports[config.defaultTarget]?.healthy == true {
+                // Silent re-probe: the user's current pick is still healthy —
+                // keep it and only refresh the latency data.
+                return
+            }
+            var updated = config
+            updated.defaultTarget = best.tunnelID
+            await commitConfig(
+                updated,
+                successMessage: quiet ? nil : "已换到最快线路「\(bestTunnel.name)」· \(best.totalLatencyMS)ms（\(healthy.count)/\(reports.count) 条可用）。"
+            )
+        } catch {
+            if !quiet {
+                showBanner(.error, "测速失败：\(error.localizedDescription)。请稍后点「换一个」重试。")
+            }
+        }
+    }
+
+    /// Silent re-probe that only refreshes latency results for the status card.
+    public func probeSubscriptionQuietly(subscriptionID subID: String) async {
+        let ids = tunnels(forSubscriptionID: subID).map(\.id)
+        await diagnoseTunnelsBatch(ids: ids, quiet: true)
+    }
+
+    /// The subscription whose group or tunnel currently carries traffic.
+    public var activeSubscriptionID: String? {
+        for sub in config.subscriptions ?? [] {
+            if sub.groupID == config.defaultTarget { return sub.id }
+            if config.tunnels.contains(where: { $0.subscriptionID == sub.id && $0.id == config.defaultTarget }) {
+                return sub.id
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Auto Maintenance (auto refresh + silent re-probe)
+
+    /// Starts the background loop that keeps subscriptions fresh: a quiet
+    /// refresh on launch and whenever a feed is due (the provider's
+    /// Profile-Update-Interval wins over `subscriptionAutoRefreshHours`,
+    /// default 6h), plus a silent latency re-probe of the active service at
+    /// most every 30 minutes.
+    public func startSubscriptionAutoMaintenance() {
+        autoMaintenanceTask?.cancel()
+        autoMaintenanceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            while !Task.isCancelled {
+                await self?.runSubscriptionMaintenanceTick()
+                try? await Task.sleep(nanoseconds: 600_000_000_000)
+            }
+        }
+    }
+
+    private func runSubscriptionMaintenanceTick() async {
+        guard isEngineConnected else { return }
+        var activeWasRefreshed = false
+        for sub in config.subscriptions ?? [] where sub.url?.isEmpty == false {
+            guard sub.isRefreshDue(fallbackIntervalHours: subscriptionAutoRefreshHours) else { continue }
+            let wasActive = activeSubscriptionID == sub.id
+            await refreshSubscription(id: sub.id, quiet: true)
+            activeWasRefreshed = activeWasRefreshed || wasActive
+        }
+        let probeStale = Date().timeIntervalSince(lastAutoProbeAt) > 30 * 60
+        if let activeID = activeSubscriptionID, activeWasRefreshed || probeStale {
+            lastAutoProbeAt = Date()
+            await probeAndSelectFastestNode(subscriptionID: activeID, quiet: true)
+        }
+    }
+
+    public func refreshSubscription(id: String, quiet: Bool = false) async {
         guard isEngineConnected else {
-            showBanner(.warning, "核心引擎未连接，无法刷新订阅。")
+            if !quiet {
+                showBanner(.warning, "核心引擎未连接，暂时无法更新。")
+            }
             return
         }
         refreshingSubscriptionIDs.insert(id)
@@ -676,15 +827,19 @@ public final class FlowGateViewModel: ObservableObject {
             config = res.config
             try? configStore.save(res.config)
             status = try await rpcClient.status()
-            showBanner(.success, "订阅「\(res.subscription.name)」已刷新：\(res.subscription.supportedCount) 个可用节点。")
+            if !quiet {
+                showBanner(.success, "「\(res.subscription.name)」已更新：\(res.subscription.supportedCount) 条线路可用。")
+            }
         } catch {
-            showBanner(.error, "刷新订阅失败：\(error.localizedDescription)")
+            if !quiet {
+                showBanner(.error, "更新失败：\(error.localizedDescription)。请稍后重试。")
+            }
         }
     }
 
     public func deleteSubscription(id: String) async {
         guard isEngineConnected else {
-            showBanner(.warning, "核心引擎未连接，无法删除订阅。")
+            showBanner(.warning, "核心引擎未连接，暂时无法删除。")
             return
         }
         do {
@@ -692,9 +847,9 @@ public final class FlowGateViewModel: ObservableObject {
             config = nextCfg
             try? configStore.save(nextCfg)
             status = try await rpcClient.status()
-            showBanner(.info, "已删除订阅及其关联节点和通道组。")
+            showBanner(.info, "已删除该服务及其线路。")
         } catch {
-            showBanner(.error, "删除订阅失败：\(error.localizedDescription)")
+            showBanner(.error, "删除失败：\(error.localizedDescription)。请稍后重试。")
         }
     }
 
@@ -747,7 +902,7 @@ public final class FlowGateViewModel: ObservableObject {
     public func setDefaultTarget(_ targetID: String, label: String) async {
         var updated = config
         updated.defaultTarget = targetID
-        await commitConfig(updated, successMessage: "已将默认出口切换为「\(label)」。")
+        await commitConfig(updated, successMessage: "当前连接已切换为「\(label)」。")
     }
 
     public func openNewPolicyForTarget(_ targetID: String, label: String) {
@@ -767,10 +922,12 @@ public final class FlowGateViewModel: ObservableObject {
         config.tunnels.filter { $0.subscriptionID == subID }
     }
 
-    public func diagnoseTunnelsBatch(ids: [String], probeTarget: String = "1.1.1.1:443") async {
+    public func diagnoseTunnelsBatch(ids: [String], probeTarget: String = "1.1.1.1:443", quiet: Bool = false) async {
         guard !ids.isEmpty else { return }
         guard isEngineConnected else {
-            showBanner(.warning, "核心引擎未运行，无法执行批量测速。")
+            if !quiet {
+                showBanner(.warning, "核心引擎未运行，暂时无法测速。")
+            }
             return
         }
         isBatchDiagnosing = true
@@ -788,10 +945,14 @@ public final class FlowGateViewModel: ObservableObject {
             for rep in reports {
                 diagnosticReports[rep.tunnelID] = rep
             }
-            let healthyCount = reports.filter(\.healthy).count
-            showBanner(.info, "批量测速完成：\(healthyCount)/\(reports.count) 个节点连通正常。")
+            if !quiet {
+                let healthyCount = reports.filter(\.healthy).count
+                showBanner(.info, "测速完成：\(healthyCount)/\(reports.count) 条线路连通。")
+            }
         } catch {
-            showBanner(.error, "批量测速失败：\(error.localizedDescription)")
+            if !quiet {
+                showBanner(.error, "测速失败：\(error.localizedDescription)。请稍后重试。")
+            }
         }
     }
 

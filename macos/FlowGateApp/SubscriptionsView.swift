@@ -7,72 +7,97 @@ struct SubscriptionsView: View {
     @State private var importInput: String = ""
     @State private var customName: String = ""
     @State private var selectedStrategy: GroupStrategy = .lowestRTT
-    @State private var setAsDefaultOnImport: Bool = true
+    @State private var importAsBackup: Bool = false
     @State private var expandedSubscriptionIDs: Set<String> = []
     @State private var showUnsupportedForIDs: Set<String> = []
+    @State private var showAdvanced: Bool = false
+    @State private var showAllServices: Bool = false
+    @State private var autoImportTask: Task<Void, Never>?
+    @State private var lastAutoImportCandidate: String = ""
 
     private var subscriptions: [SubscriptionConfig] {
         viewModel.config.subscriptions ?? []
     }
 
+    /// Active service first, the rest in config order.
+    private var orderedSubscriptions: [SubscriptionConfig] {
+        let activeID = viewModel.activeSubscriptionID
+        let rest = subscriptions.filter { $0.id != activeID }
+        guard let activeID, let active = subscriptions.first(where: { $0.id == activeID }) else {
+            return rest
+        }
+        return [active] + rest
+    }
+
+    private var visibleSubscriptions: [SubscriptionConfig] {
+        showAllServices ? orderedSubscriptions : Array(orderedSubscriptions.prefix(3))
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 16) {
                 headerBar
                 quickImportCard
-                if viewModel.hasProbedLocalProxies || viewModel.isProbingLocalProxies {
-                    localProxyDiscoveryCard
-                }
-                subscriptionsSection
+                statusCardsSection
+                advancedSection
             }
             .padding(20)
+        }
+        .onChange(of: importInput) { _, newValue in
+            scheduleAutoImport(candidate: newValue)
+        }
+        .onDisappear {
+            autoImportTask?.cancel()
         }
     }
 
     // MARK: - Header
 
     private var headerBar: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("订阅与一键导入")
-                    .font(.title2.bold())
-                Text("支持 Base64 节点列表、YAML 配置文件（proxies:）与 Shadowsocks / Trojan / VLESS / VMess 洁净室直连")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            if !subscriptions.isEmpty {
-                Button {
-                    let allSubTunnelIDs = viewModel.config.tunnels
-                        .filter { $0.subscriptionID != nil }
-                        .map(\.id)
-                    Task { await viewModel.diagnoseTunnelsBatch(ids: allSubTunnelIDs) }
-                } label: {
-                    if viewModel.isBatchDiagnosing {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.small)
-                            Text("测速中...")
-                        }
-                    } else {
-                        Label("全部节点测速", systemImage: "speedometer")
-                    }
-                }
-                .buttonStyle(.bordered)
-                .disabled(viewModel.isBatchDiagnosing || !viewModel.isEngineConnected)
-            }
+        VStack(alignment: .leading, spacing: 2) {
+            Text("连接")
+                .font(.title2.bold())
+            Text("把服务商发你的链接贴进来，自动连上最快的线路。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
-    // MARK: - Top One-Click Import Bar
+    // MARK: - Paste-to-Import Box
 
     private var quickImportCard: some View {
         VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                TextField(
+                    "粘贴链接，自动导入",
+                    text: $importInput,
+                    axis: .vertical
+                )
+                .textFieldStyle(.roundedBorder)
+                .lineLimit(1...4)
+                .font(.callout.monospaced())
+                .disabled(viewModel.isImportingSubscription)
+
+                if viewModel.isImportingSubscription {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("导入中")
+                    }
+                    .frame(minWidth: 88)
+                } else if !importInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button {
+                        runImport(input: importInput)
+                    } label: {
+                        Label("导入", systemImage: "square.and.arrow.down")
+                            .frame(minWidth: 60)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!viewModel.isEngineConnected)
+                    .help("识别不了时点这里手动导入")
+                }
+            }
+
             HStack(spacing: 8) {
-                Image(systemName: "link.badge.plus")
-                    .foregroundStyle(Color.accentColor)
-                Text("一键导入订阅或分享链接")
-                    .font(.headline)
-                Spacer()
                 Button {
                     if let file = viewModel.pickSubscriptionNodeFile() {
                         importInput = file.text
@@ -84,78 +109,13 @@ struct SubscriptionsView: View {
                     Label("从文件导入", systemImage: "doc.badge.plus")
                 }
                 .buttonStyle(.bordered)
-                .disabled(!viewModel.isEngineConnected)
-                .help("选择 .yaml / .yml / .txt / .list 节点配置文件，内容将填入下方文本框")
-                Button {
-                    Task { await viewModel.probeLocalProxies() }
-                } label: {
-                    if viewModel.isProbingLocalProxies {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.small)
-                            Text("正在探测本地端口...")
-                        }
-                    } else {
-                        Label("从本地代理端口导入", systemImage: "antenna.radiowaves.left.and.right")
-                    }
-                }
-                .buttonStyle(.bordered)
-                .disabled(viewModel.isProbingLocalProxies || !viewModel.isEngineConnected)
-                .help("自动扫描本机 7890 / 7897 / 1080 / 10808 等常见代理端口并一键接入")
-            }
+                .controlSize(.small)
+                .disabled(!viewModel.isEngineConnected || viewModel.isImportingSubscription)
+                .help("选择 .yaml / .yml / .txt / .list 配置文件，内容将自动导入")
 
-            HStack(alignment: .top, spacing: 10) {
-                TextField(
-                    "粘贴订阅链接或节点分享链接，或点右上角「从文件导入」选择 .yaml/.txt 配置文件",
-                    text: $importInput,
-                    axis: .vertical
-                )
-                .textFieldStyle(.roundedBorder)
-                .lineLimit(1...4)
-                .font(.callout.monospaced())
-
-                Button {
-                    Task {
-                        let ok = await viewModel.importSubscription(
-                            input: importInput,
-                            name: customName,
-                            strategy: selectedStrategy,
-                            setAsDefault: setAsDefaultOnImport
-                        )
-                        if ok {
-                            importInput = ""
-                            customName = ""
-                            setAsDefaultOnImport = true
-                            if let newest = viewModel.config.subscriptions?.last {
-                                expandedSubscriptionIDs.insert(newest.id)
-                            }
-                        }
-                    }
-                } label: {
-                    if viewModel.isImportingSubscription {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text("导入中")
-                        }
-                        .frame(minWidth: 88)
-                    } else {
-                        Label("一键导入", systemImage: "square.and.arrow.down")
-                            .frame(minWidth: 88)
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(
-                    viewModel.isImportingSubscription
-                        || !viewModel.isEngineConnected
-                        || importInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                )
-            }
-
-            ViewThatFits(in: .horizontal) {
-                importOptionsRow
-                VStack(alignment: .leading, spacing: 8) {
-                    importOptionsRowCompactTop
-                    importOptionsRowCompactBottom
-                }
+                Text("粘贴即导入，不用点按钮")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
         }
         .padding(16)
@@ -166,62 +126,246 @@ struct SubscriptionsView: View {
         )
     }
 
-    private var importOptionsRow: some View {
-        HStack(spacing: 14) {
-            TextField("自定义名称（可选）", text: $customName)
-                .textFieldStyle(.roundedBorder)
-                .frame(maxWidth: 200)
-
-            Picker("优选策略", selection: $selectedStrategy) {
-                Text("最低延迟优选").tag(GroupStrategy.lowestRTT)
-                Text("主备故障转移").tag(GroupStrategy.failover)
-            }
-            .pickerStyle(.segmented)
-            .frame(maxWidth: 220)
-
-            Toggle("导入后设为默认出口组", isOn: $setAsDefaultOnImport)
-                .toggleStyle(.checkbox)
-                .font(.caption)
-
-            Spacer()
+    private func scheduleAutoImport(candidate: String) {
+        autoImportTask?.cancel()
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SubscriptionLinkDetector.isLikelyImportable(trimmed),
+              trimmed != lastAutoImportCandidate,
+              viewModel.isEngineConnected,
+              !viewModel.isImportingSubscription else { return }
+        autoImportTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled else { return }
+            guard importInput.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
+            lastAutoImportCandidate = trimmed
+            runImport(input: trimmed)
         }
     }
 
-    private var importOptionsRowCompactTop: some View {
-        HStack(spacing: 10) {
-            TextField("自定义名称（可选）", text: $customName)
-                .textFieldStyle(.roundedBorder)
-            Picker("优选策略", selection: $selectedStrategy) {
-                Text("最低延迟").tag(GroupStrategy.lowestRTT)
-                Text("故障转移").tag(GroupStrategy.failover)
+    private func runImport(input: String) {
+        Task {
+            let ok = await viewModel.importSubscriptionAuto(
+                input: input,
+                name: customName,
+                strategy: selectedStrategy,
+                setAsDefault: !importAsBackup
+            )
+            if ok {
+                importInput = ""
+                customName = ""
+                importAsBackup = false
             }
-            .pickerStyle(.segmented)
-            .frame(maxWidth: 180)
         }
     }
 
-    private var importOptionsRowCompactBottom: some View {
-        Toggle("导入后设为默认自动优选组", isOn: $setAsDefaultOnImport)
-            .toggleStyle(.checkbox)
-            .font(.caption)
-    }
+    // MARK: - Status Cards
 
-    // MARK: - Local Proxy Discovery Bar
-
-    private var localProxyDiscoveryCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("本机代理端口探测结果", systemImage: "desktopcomputer")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Button("重新扫描") {
-                    Task { await viewModel.probeLocalProxies() }
+    @ViewBuilder
+    private var statusCardsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if subscriptions.isEmpty {
+                Text("还没有连接。把服务商发你的链接贴到上面的框里，剩下的交给 FlowGate。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(18)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+            } else {
+                ForEach(visibleSubscriptions) { sub in
+                    statusCard(for: sub)
                 }
-                .buttonStyle(.link)
+                if orderedSubscriptions.count > 3 {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) { showAllServices.toggle() }
+                    } label: {
+                        Label(
+                            showAllServices ? "收起" : "还有 \(orderedSubscriptions.count - 3) 个服务",
+                            systemImage: showAllServices ? "chevron.up" : "chevron.down"
+                        )
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.medium))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func statusCard(for sub: SubscriptionConfig) -> some View {
+        let isActive = viewModel.activeSubscriptionID == sub.id
+        let current = currentNode(for: sub)
+        StatusCardView(
+            sub: sub,
+            isActive: isActive,
+            isConnected: viewModel.isEngineConnected && viewModel.status.running,
+            isProbing: viewModel.autoProbingSubscriptionIDs.contains(sub.id),
+            isRefreshing: viewModel.refreshingSubscriptionIDs.contains(sub.id),
+            currentNodeName: current.tunnel?.name,
+            currentReport: current.report,
+            topNodes: topNodeChoices(for: sub),
+            hasRemoteURL: sub.url?.isEmpty == false,
+            onPickNode: { tid, name in
+                Task { await viewModel.setDefaultTarget(tid, label: name) }
+            },
+            onAutoPick: {
+                Task { await viewModel.probeAndSelectFastestNode(subscriptionID: sub.id) }
+            },
+            onUseThis: {
+                Task {
+                    if let gid = sub.groupID {
+                        await viewModel.setDefaultTarget(gid, label: sub.name)
+                    }
+                    await viewModel.probeAndSelectFastestNode(subscriptionID: sub.id)
+                }
+            },
+            onRefresh: {
+                Task { await viewModel.refreshSubscription(id: sub.id) }
+            },
+            onOpenAdvanced: {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    showAdvanced = true
+                    expandedSubscriptionIDs.insert(sub.id)
+                }
+            },
+            onDelete: {
+                expandedSubscriptionIDs.remove(sub.id)
+                Task { await viewModel.deleteSubscription(id: sub.id) }
+            }
+        )
+    }
+
+    /// The tunnel currently carrying this service's traffic: the pinned
+    /// default node, or the fastest healthy reported member of its group.
+    private func currentNode(for sub: SubscriptionConfig) -> (tunnel: TunnelConfig?, report: DiagnosticReport?) {
+        let ts = viewModel.tunnels(forSubscriptionID: sub.id)
+        if let t = ts.first(where: { $0.id == viewModel.config.defaultTarget }) {
+            return (t, viewModel.diagnosticReports[t.id])
+        }
+        guard sub.groupID == viewModel.config.defaultTarget else { return (nil, nil) }
+        let best = ts
+            .compactMap { t -> (TunnelConfig, DiagnosticReport)? in
+                guard let r = viewModel.diagnosticReports[t.id], r.healthy else { return nil }
+                return (t, r)
+            }
+            .sorted { $0.1.totalLatencyMS < $1.1.totalLatencyMS }
+            .first
+        return (best?.0, best?.1)
+    }
+
+    /// Up to 5 fastest probed lines for the 「换一个」 menu.
+    private func topNodeChoices(for sub: SubscriptionConfig, limit: Int = 5) -> [StatusCardView.NodeChoice] {
+        Array(viewModel.tunnels(forSubscriptionID: sub.id)
+            .compactMap { t -> StatusCardView.NodeChoice? in
+                guard let r = viewModel.diagnosticReports[t.id] else { return nil }
+                return StatusCardView.NodeChoice(id: t.id, name: t.name, latencyMS: r.totalLatencyMS, healthy: r.healthy)
+            }
+            .sorted { a, b in
+                if a.healthy != b.healthy { return a.healthy }
+                return a.latencyMS < b.latencyMS
+            }
+            .prefix(limit))
+    }
+
+    // MARK: - Advanced (collapsed): full cards, node tables, strategies, tools
+
+    private var advancedSection: some View {
+        DisclosureGroup(isExpanded: $showAdvanced) {
+            VStack(alignment: .leading, spacing: 16) {
+                autoRefreshRow
+                importOptionsSection
+                localProxySection
+                if !subscriptions.isEmpty {
+                    fullDetailsSection
+                }
+            }
+            .padding(.top, 10)
+        } label: {
+            Label("高级", systemImage: "gearshape")
+                .font(.subheadline.weight(.semibold))
+        }
+        .padding(14)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private var autoRefreshRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                Text("自动更新")
+                    .font(.callout.weight(.medium))
+                Stepper(
+                    "每 \(viewModel.subscriptionAutoRefreshHours) 小时",
+                    value: Binding(
+                        get: { viewModel.subscriptionAutoRefreshHours },
+                        set: { viewModel.subscriptionAutoRefreshHours = $0 }
+                    ),
+                    in: 1...168
+                )
                 .font(.caption)
-                .disabled(viewModel.isProbingLocalProxies)
+            }
+            Text("到点自动同步服务商的最新线路，并静默帮你换到最快的。服务商自带更新周期时会听服务商的。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var importOptionsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("导入选项")
+                .font(.callout.weight(.medium))
+            HStack(spacing: 14) {
+                TextField("给这个服务起个名字（可选）", text: $customName)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 220)
+                Picker("选路方式", selection: $selectedStrategy) {
+                    Text("自动选最快").tag(GroupStrategy.lowestRTT)
+                    Text("主备切换").tag(GroupStrategy.failover)
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 220)
+                Toggle("导入为备用（先不用于上网）", isOn: $importAsBackup)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+            }
+        }
+    }
+
+    private var localProxySection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("从本机其他代理接入")
+                    .font(.callout.weight(.medium))
+                Spacer()
+                Button {
+                    Task { await viewModel.probeLocalProxies() }
+                } label: {
+                    if viewModel.isProbingLocalProxies {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.small)
+                            Text("正在扫描")
+                        }
+                    } else {
+                        Text("扫描本机代理端口")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.isProbingLocalProxies || !viewModel.isEngineConnected)
+                .help("自动扫描本机 7890 / 7897 / 1080 / 10808 等常见代理端口")
             }
 
+            if viewModel.hasProbedLocalProxies || viewModel.isProbingLocalProxies {
+                localProxyDiscoveryResults
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var localProxyDiscoveryResults: some View {
+        VStack(alignment: .leading, spacing: 8) {
             if viewModel.isProbingLocalProxies {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -230,7 +374,7 @@ struct SubscriptionsView: View {
                         .foregroundStyle(.secondary)
                 }
             } else if viewModel.detectedLocalProxies.isEmpty {
-                Text("未发现其他运行中的本地代理端口。您可直接粘贴订阅链接由 FlowGate 洁净室核心直连。")
+                Text("没发现本机上有正在运行的其他代理。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -254,13 +398,13 @@ struct SubscriptionsView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("一键接入") {
+                        Button("接入") {
                             Task { await viewModel.importLocalProxyCandidate(cand, setAsDefault: false) }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
 
-                        Button("接入并设为默认") {
+                        Button("接入并使用") {
                             Task { await viewModel.importLocalProxyCandidate(cand, setAsDefault: true) }
                         }
                         .buttonStyle(.borderedProminent)
@@ -271,117 +415,314 @@ struct SubscriptionsView: View {
                 }
             }
         }
-        .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.green.opacity(0.25), lineWidth: 1)
-        )
     }
 
-    // MARK: - Subscription Cards Grid & Expanded Nodes
-
-    private var subscriptionsSection: some View {
+    /// The pre-simplification full subscription cards plus per-node drawers —
+    /// every capability kept, just collapsed behind 「高级」.
+    private var fullDetailsSection: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("已配置订阅（\(subscriptions.count)）")
-                    .font(.headline)
+                Text("全部详情")
+                    .font(.callout.weight(.medium))
                 Spacer()
-                if !subscriptions.isEmpty {
-                    Text("当前默认出口：\(viewModel.config.displayName(forTarget: viewModel.config.defaultTarget))")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if subscriptions.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("尚未导入任何订阅服务")
-                        .font(.callout.weight(.medium))
-                    Text("在上方粘贴订阅链接（支持 Base64 URI 与 YAML proxies: 格式），或点击「从文件导入」选择 .yaml/.txt 配置文件，即可自动导入全部 Shadowsocks / Trojan / VLESS / VMess 节点并生成「订阅优选」最低延迟通道组。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(18)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-            } else {
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 320, maximum: 580), spacing: 14)],
-                    alignment: .leading,
-                    spacing: 14
-                ) {
-                    ForEach(subscriptions) { sub in
-                        SubscriptionCardView(
-                            sub: sub,
-                            isActiveDefault: sub.groupID != nil && viewModel.config.defaultTarget == sub.groupID,
-                            isRefreshing: viewModel.refreshingSubscriptionIDs.contains(sub.id),
-                            isExpanded: expandedSubscriptionIDs.contains(sub.id),
-                            onRefresh: {
-                                Task { await viewModel.refreshSubscription(id: sub.id) }
-                            },
-                            onBatchTest: {
-                                let ids = viewModel.tunnels(forSubscriptionID: sub.id).map(\.id)
-                                expandedSubscriptionIDs.insert(sub.id)
-                                Task { await viewModel.diagnoseTunnelsBatch(ids: ids) }
-                            },
-                            onActivateGroup: {
-                                if let gid = sub.groupID {
-                                    Task { await viewModel.setDefaultTarget(gid, label: "订阅优选 (\(sub.name))") }
-                                }
-                            },
-                            onToggleExpand: {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    if expandedSubscriptionIDs.contains(sub.id) {
-                                        expandedSubscriptionIDs.remove(sub.id)
-                                    } else {
-                                        expandedSubscriptionIDs.insert(sub.id)
-                                    }
-                                }
-                            },
-                            onDelete: {
-                                expandedSubscriptionIDs.remove(sub.id)
-                                Task { await viewModel.deleteSubscription(id: sub.id) }
-                            }
-                        )
+                Text("当前默认出口：\(viewModel.config.displayName(forTarget: viewModel.config.defaultTarget))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button {
+                    let allSubTunnelIDs = viewModel.config.tunnels
+                        .filter { $0.subscriptionID != nil }
+                        .map(\.id)
+                    Task { await viewModel.diagnoseTunnelsBatch(ids: allSubTunnelIDs) }
+                } label: {
+                    if viewModel.isBatchDiagnosing {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.small)
+                            Text("测速中...")
+                        }
+                    } else {
+                        Label("全部线路测速", systemImage: "speedometer")
                     }
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.isBatchDiagnosing || !viewModel.isEngineConnected)
+            }
 
-                // Expanded node drawers rendered cleanly at full width below the card grid
-                ForEach(subscriptions.filter { expandedSubscriptionIDs.contains($0.id) }) { sub in
-                    SubscriptionNodesDrawerView(
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 320, maximum: 580), spacing: 14)],
+                alignment: .leading,
+                spacing: 14
+            ) {
+                ForEach(subscriptions) { sub in
+                    SubscriptionCardView(
                         sub: sub,
-                        tunnels: viewModel.tunnels(forSubscriptionID: sub.id),
-                        defaultTarget: viewModel.config.defaultTarget,
-                        diagnosticReports: viewModel.diagnosticReports,
-                        diagnosingTunnelIDs: viewModel.diagnosingTunnelIDs,
-                        showUnsupported: Binding(
-                            get: { showUnsupportedForIDs.contains(sub.id) },
-                            set: { on in
-                                if on { showUnsupportedForIDs.insert(sub.id) } else { showUnsupportedForIDs.remove(sub.id) }
-                            }
-                        ),
+                        isActiveDefault: sub.groupID != nil && viewModel.config.defaultTarget == sub.groupID,
+                        isRefreshing: viewModel.refreshingSubscriptionIDs.contains(sub.id),
+                        isExpanded: expandedSubscriptionIDs.contains(sub.id),
+                        onRefresh: {
+                            Task { await viewModel.refreshSubscription(id: sub.id) }
+                        },
                         onBatchTest: {
                             let ids = viewModel.tunnels(forSubscriptionID: sub.id).map(\.id)
+                            expandedSubscriptionIDs.insert(sub.id)
                             Task { await viewModel.diagnoseTunnelsBatch(ids: ids) }
                         },
-                        onTestSingle: { tid in
-                            Task { await viewModel.diagnoseTunnel(id: tid) }
+                        onActivateGroup: {
+                            if let gid = sub.groupID {
+                                Task { await viewModel.setDefaultTarget(gid, label: "订阅优选 (\(sub.name))") }
+                            }
                         },
-                        onSelectDefault: { tid, name in
-                            Task { await viewModel.setDefaultTarget(tid, label: name) }
+                        onToggleExpand: {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                if expandedSubscriptionIDs.contains(sub.id) {
+                                    expandedSubscriptionIDs.remove(sub.id)
+                                } else {
+                                    expandedSubscriptionIDs.insert(sub.id)
+                                }
+                            }
                         },
-                        onUseInPolicy: { tid, name in
-                            viewModel.openNewPolicyForTarget(tid, label: name)
+                        onDelete: {
+                            expandedSubscriptionIDs.remove(sub.id)
+                            Task { await viewModel.deleteSubscription(id: sub.id) }
                         }
                     )
                 }
+            }
+
+            ForEach(subscriptions.filter { expandedSubscriptionIDs.contains($0.id) }) { sub in
+                SubscriptionNodesDrawerView(
+                    sub: sub,
+                    tunnels: viewModel.tunnels(forSubscriptionID: sub.id),
+                    defaultTarget: viewModel.config.defaultTarget,
+                    diagnosticReports: viewModel.diagnosticReports,
+                    diagnosingTunnelIDs: viewModel.diagnosingTunnelIDs,
+                    showUnsupported: Binding(
+                        get: { showUnsupportedForIDs.contains(sub.id) },
+                        set: { on in
+                            if on { showUnsupportedForIDs.insert(sub.id) } else { showUnsupportedForIDs.remove(sub.id) }
+                        }
+                    ),
+                    onBatchTest: {
+                        let ids = viewModel.tunnels(forSubscriptionID: sub.id).map(\.id)
+                        Task { await viewModel.diagnoseTunnelsBatch(ids: ids) }
+                    },
+                    onTestSingle: { tid in
+                        Task { await viewModel.diagnoseTunnel(id: tid) }
+                    },
+                    onSelectDefault: { tid, name in
+                        Task { await viewModel.setDefaultTarget(tid, label: name) }
+                    },
+                    onUseInPolicy: { tid, name in
+                        viewModel.openNewPolicyForTarget(tid, label: name)
+                    }
+                )
             }
         }
     }
 }
 
-// MARK: - Subscription Card
+// MARK: - Simplified Status Card
+
+private struct StatusCardView: View {
+    struct NodeChoice: Identifiable {
+        let id: String
+        let name: String
+        let latencyMS: Int64
+        let healthy: Bool
+    }
+
+    let sub: SubscriptionConfig
+    let isActive: Bool
+    let isConnected: Bool
+    let isProbing: Bool
+    let isRefreshing: Bool
+    let currentNodeName: String?
+    let currentReport: DiagnosticReport?
+    let topNodes: [NodeChoice]
+    let hasRemoteURL: Bool
+    let onPickNode: (String, String) -> Void
+    let onAutoPick: () -> Void
+    let onUseThis: () -> Void
+    let onRefresh: () -> Void
+    let onOpenAdvanced: () -> Void
+    let onDelete: () -> Void
+
+    @State private var showDeleteConfirm = false
+
+    private static let expireFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd"
+        return f
+    }()
+
+    private var expiryText: (text: String, urgent: Bool)? {
+        guard let days = sub.daysUntilExpiry() else { return nil }
+        let date = Date(timeIntervalSince1970: TimeInterval(sub.expireUnix))
+        return ("\(Self.expireFormatter.string(from: date)) 到期", days <= 7)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Line 1: ● connection state · current line · latency
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(isActive ? (isConnected ? Color.green : Color.orange) : Color.gray.opacity(0.5))
+                    .frame(width: 9, height: 9)
+                if isActive {
+                    Text(isConnected ? "已连接" : "未连接")
+                        .font(.callout.weight(.semibold))
+                    if let name = currentNodeName {
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+                        Text(name)
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    if isProbing || isRefreshing {
+                        ProgressView().controlSize(.small)
+                        Text(isProbing ? "正在挑最快线路" : "正在更新")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if let report = currentReport, report.healthy {
+                        Text("· \(report.totalLatencyMS)ms")
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(report.totalLatencyMS < 150 ? .green : (report.totalLatencyMS < 350 ? .orange : .red))
+                    }
+                } else {
+                    Text("未使用")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            // Line 2: service name · remaining traffic · expiry
+            HStack(spacing: 4) {
+                Text(sub.name)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                if let remaining = sub.remainingTrafficPercent {
+                    Text("· 剩余 \(remaining)%")
+                        .foregroundStyle(remaining <= 20 ? Color.red : Color.secondary)
+                }
+                if let expiry = expiryText {
+                    Text("· \(expiry.text)")
+                        .foregroundStyle(expiry.urgent ? Color.orange : Color.secondary)
+                }
+                Spacer()
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            // One-line human-readable failure + clickable fix.
+            if isActive, let report = currentReport, !report.healthy, !isProbing {
+                HStack(spacing: 8) {
+                    Text("这条线路暂时连不上。")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Button("点这里换条最快的") {
+                        onAutoPick()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption.weight(.medium))
+                }
+            }
+
+            // Actions: [换一个] Top5 / [用这个] · [⋯]
+            HStack(spacing: 8) {
+                if isActive {
+                    Menu {
+                        Button("自动选最快") { onAutoPick() }
+                        if !topNodes.isEmpty {
+                            Divider()
+                            ForEach(topNodes) { choice in
+                                Button {
+                                    onPickNode(choice.id, choice.name)
+                                } label: {
+                                    if choice.healthy {
+                                        Text("\(choice.name) · \(choice.latencyMS)ms")
+                                    } else {
+                                        Text("\(choice.name) · 连不上")
+                                    }
+                                }
+                            }
+                        } else if !isProbing {
+                            Text("测速后这里会列出最快的几条线路")
+                        }
+                    } label: {
+                        if isProbing {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.small)
+                                Text("测速中")
+                            }
+                        } else {
+                            Label("换一个", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                    }
+                    .menuStyle(.borderedButton)
+                    .controlSize(.small)
+                    .disabled(isProbing)
+                } else {
+                    Button("用这个") { onUseThis() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+
+                Spacer()
+
+                Menu {
+                    if hasRemoteURL {
+                        Button {
+                            onRefresh()
+                        } label: {
+                            Label("立即更新", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(isRefreshing)
+                    }
+                    Button {
+                        onAutoPick()
+                    } label: {
+                        Label("重新测速", systemImage: "speedometer")
+                    }
+                    Button {
+                        onOpenAdvanced()
+                    } label: {
+                        Label("查看全部线路和高级设置", systemImage: "list.bullet")
+                    }
+                    Divider()
+                    Button(role: .destructive) {
+                        showDeleteConfirm = true
+                    } label: {
+                        Label("删除这个服务", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .frame(minWidth: 20)
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(isActive ? Color.green.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: isActive ? 1.5 : 1)
+        )
+        .confirmationDialog(
+            "删除「\(sub.name)」？",
+            isPresented: $showDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("删除这个服务", role: .destructive, action: onDelete)
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("会同时删掉它带进来的 \(sub.supportedCount) 条线路。")
+        }
+    }
+}
+
+// MARK: - Subscription Card (full detail, lives under 「高级」)
 
 private struct SubscriptionCardView: View {
     let sub: SubscriptionConfig
@@ -569,7 +910,7 @@ private struct SubscriptionCardView: View {
     }
 }
 
-// MARK: - Expanded Subscription Nodes Drawer
+// MARK: - Expanded Subscription Nodes Drawer (lives under 「高级」)
 
 private struct SubscriptionNodesDrawerView: View {
     let sub: SubscriptionConfig
