@@ -543,12 +543,18 @@ public final class FlowGateViewModel: ObservableObject {
 
         let lines = trimmed.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         let isSingleHTTPURL = lines.count == 1 && (trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://"))
+        // A single http(s)://user:pass@host:port line is an HTTP proxy node link,
+        // not a fetchable subscription URL — feed it to the raw-text parser.
+        let isHTTPProxyNodeLink: Bool = {
+            guard isSingleHTTPURL, let comps = URLComponents(string: trimmed) else { return false }
+            return comps.user != nil || comps.password != nil
+        }()
         let customName = name.trimmingCharacters(in: .whitespacesAndNewlines)
 
         do {
             let res = try await rpcClient.importSubscription(
-                url: isSingleHTTPURL ? trimmed : nil,
-                rawText: isSingleHTTPURL ? nil : trimmed,
+                url: isSingleHTTPURL && !isHTTPProxyNodeLink ? trimmed : nil,
+                rawText: isSingleHTTPURL && !isHTTPProxyNodeLink ? nil : trimmed,
                 name: customName.isEmpty ? nil : customName,
                 strategy: strategy,
                 setAsDefault: setAsDefault

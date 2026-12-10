@@ -381,6 +381,8 @@ private struct SubscriptionCardView: View {
     let onToggleExpand: () -> Void
     let onDelete: () -> Void
 
+    @State private var showDeleteConfirm = false
+
     private var usageTint: Color {
         let ratio = sub.usageFraction
         if ratio >= 0.90 { return .red }
@@ -430,11 +432,23 @@ private struct SubscriptionCardView: View {
                     .disabled(isRefreshing)
                     .help("重新拉取订阅链接并更新节点与流量信息")
                 }
-                Button(role: .destructive, action: onDelete) {
+                Button(role: .destructive) {
+                    showDeleteConfirm = true
+                } label: {
                     Image(systemName: "trash")
                 }
                 .buttonStyle(.borderless)
                 .help("删除订阅及其所有导入节点")
+                .confirmationDialog(
+                    "删除订阅「\(sub.name)」？",
+                    isPresented: $showDeleteConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button("删除订阅及全部节点", role: .destructive, action: onDelete)
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("将连同删除该订阅导入的 \(sub.supportedCount) 个节点及自动生成的通道组，引用它们的分流策略会重置为直连。")
+                }
             }
 
             // Traffic Quota Bar (when subscription-userinfo provided total_bytes)
