@@ -16,10 +16,11 @@ mkdir -p "${DIST_DIR}"
 echo "==> [1/6] Generating original geometric prism AppIcon.icns..."
 swift "${SCRIPT_DIR}/generate-app-icon.swift" "${ICNS_PATH}"
 
-echo "==> [2/6] Building Release Go core daemon (dist/flowgated)..."
+echo "==> [2/6] Building Release Go binaries (dist/flowgated + dist/flowgate-mcp)..."
 (
   cd "${REPO_ROOT}/core"
   go build -trimpath -ldflags="-s -w" -o "${DIST_DIR}/flowgated" ./cmd/flowgated
+  go build -trimpath -ldflags="-s -w" -o "${DIST_DIR}/flowgate-mcp" ./cmd/flowgate-mcp
 )
 
 echo "==> [3/6] Building Release SwiftUI desktop app (FlowGateApp)..."
@@ -38,12 +39,14 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
 cp "${SWIFT_APP_BIN}" "${MACOS_DIR}/FlowGate"
 cp "${DIST_DIR}/flowgated" "${MACOS_DIR}/flowgated"
-chmod 755 "${MACOS_DIR}/FlowGate" "${MACOS_DIR}/flowgated"
+cp "${DIST_DIR}/flowgate-mcp" "${MACOS_DIR}/flowgate-mcp"
+chmod 755 "${MACOS_DIR}/FlowGate" "${MACOS_DIR}/flowgated" "${MACOS_DIR}/flowgate-mcp"
 cp "${ICNS_PATH}" "${RESOURCES_DIR}/AppIcon.icns"
 
 # Sign bundled flowgated first, then pin its exact SHA-256 digest in Info.plist
 # so PrivilegedHelperManager can verify binary integrity before any elevated install.
 codesign --force --sign - "${MACOS_DIR}/flowgated"
+codesign --force --sign - "${MACOS_DIR}/flowgate-mcp"
 FLOWGATED_SHA256="$(shasum -a 256 "${MACOS_DIR}/flowgated" | awk '{print $1}')"
 echo "    Pinned flowgated SHA-256: ${FLOWGATED_SHA256}"
 
@@ -104,4 +107,4 @@ if [[ "${ACTUAL_SHA256}" != "${FLOWGATED_SHA256}" ]]; then
 fi
 
 echo "==> Done! Bundle ready at ${APP_BUNDLE}"
-ls -lh "${MACOS_DIR}/FlowGate" "${MACOS_DIR}/flowgated" "${RESOURCES_DIR}/AppIcon.icns"
+ls -lh "${MACOS_DIR}/FlowGate" "${MACOS_DIR}/flowgated" "${MACOS_DIR}/flowgate-mcp" "${RESOURCES_DIR}/AppIcon.icns"
