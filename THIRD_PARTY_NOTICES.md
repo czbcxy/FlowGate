@@ -50,23 +50,23 @@ FlowGate is a clean-room original project with zero GPL/AGPL dependencies. The G
 ### 9. go-winio (`github.com/Microsoft/go-winio`)
 - **License**: MIT License
 - **Copyright**: Copyright (c) 2015 Microsoft
-- **Usage**: Windows Named Pipe server (`winio.ListenPipe` with restricted SDDL DACL) and client (`winio.DialPipe`) transport for the FlowGate NDJSON RPC control plane, replacing the macOS Unix Domain Socket endpoint.
+- **Usage**: Windows Named Pipe server (`winio.ListenPipe` with restricted SDDL DACL and `FILE_CREATE` first-instance exclusivity) and client (`winio.DialPipe`) transport for the FlowGate NDJSON RPC control plane, replacing the macOS Unix Domain Socket endpoint.
 
 ---
 
 ## Indirect Dependencies
 
-### 6. Google B-Tree (`github.com/google/btree`)
+### 10. Google B-Tree (`github.com/google/btree`)
 - **License**: Apache License 2.0
 - **Copyright**: Copyright 2014 Google Inc.
 - **Usage**: Transitive dependency of `gvisor.dev/gvisor`.
 
-### 7. Go Experimental Packages (`golang.org/x/exp`)
+### 11. Go Experimental Packages (`golang.org/x/exp`)
 - **License**: BSD 3-Clause License
 - **Copyright**: Copyright (c) 2009 The Go Authors
 - **Usage**: Transitive dependency of `gvisor.dev/gvisor`.
 
-### 8. Go Extended Time (`golang.org/x/time`)
+### 12. Go Extended Time (`golang.org/x/time`)
 - **License**: BSD 3-Clause License
 - **Copyright**: Copyright (c) 2009 The Go Authors
 - **Usage**: Transitive dependency of `gvisor.dev/gvisor`.
@@ -81,9 +81,9 @@ The macOS SwiftUI desktop client (`FlowGateCore` and `FlowGateApp`) has **zero t
 
 ## Windows Desktop Client (`windows/`)
 
-- **`FlowGate.Core`**: **Zero third-party NuGet dependencies** — relies exclusively on the .NET 8 BCL (`System.IO.Pipes`, `System.Text.Json`, `Microsoft.Win32.Registry`, `System.Security.Principal`) and Windows OS DLLs (`advapi32.dll`, `wininet.dll`).
-- **`FlowGate.App`**: Relies exclusively on Microsoft's official OS vendor SDK packages (`Microsoft.WindowsAppSDK` and `Microsoft.Windows.SDK.BuildTools`) for WinUI 3 / Single-Project Packaged MSIX desktop rendering.
-- **`FlowGate.Tests`** (test-only, not shipped in production): Uses `xUnit` (Apache-2.0) and `Microsoft.NET.Test.Sdk` (MIT).
+- **`FlowGate.Core`**: **Zero third-party NuGet dependencies** — relies exclusively on the .NET 8 BCL (`System.IO.Pipes`, `System.Text.Json`, `Microsoft.Win32.Registry`, `System.Security.Principal`) and Windows OS system DLLs (`kernel32.dll`, `advapi32.dll`, `wininet.dll`) for Named Pipe server PID/SID verification (`GetNamedPipeServerProcessId`, `OpenProcess`, `OpenProcessToken`, `GetTokenInformation`, `ConvertSidToStringSidW`), Windows SCM control, and WinINet proxy management.
+- **`FlowGate.App`**: Relies exclusively on Microsoft's official OS vendor SDK packages (`Microsoft.WindowsAppSDK` and `Microsoft.Windows.SDK.BuildTools`) for WinUI 3 / Single-Project Packaged MSIX and unpackaged portable desktop rendering.
+- **`FlowGate.Tests`** (test-only, not shipped in production): Uses `xunit` (Apache-2.0), `xunit.runner.visualstudio` (Apache-2.0), and `Microsoft.NET.Test.Sdk` (MIT).
 
 ---
 
