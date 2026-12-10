@@ -96,6 +96,8 @@ public final class FlowGateViewModel: ObservableObject {
     private let daemonManager: FlowGateDaemonManager
     private let proxyManager: SystemProxyManager
     private let helperManager: PrivilegedHelperManager
+    private let snapshotManager: NetworkSnapshotManager
+    private let restoreManager: EmergencyRestoreManager
     private let rpcClient: FlowGateRPCClient
     private let userSocketPath: String
 
@@ -106,12 +108,16 @@ public final class FlowGateViewModel: ObservableObject {
         configStore: FlowGateConfigStore = FlowGateConfigStore(),
         daemonManager: FlowGateDaemonManager = FlowGateDaemonManager(),
         proxyManager: SystemProxyManager = SystemProxyManager(),
-        helperManager: PrivilegedHelperManager = PrivilegedHelperManager()
+        helperManager: PrivilegedHelperManager = PrivilegedHelperManager(),
+        snapshotManager: NetworkSnapshotManager = NetworkSnapshotManager(),
+        restoreManager: EmergencyRestoreManager = EmergencyRestoreManager()
     ) {
         self.configStore = configStore
         self.daemonManager = daemonManager
         self.proxyManager = proxyManager
         self.helperManager = helperManager
+        self.snapshotManager = snapshotManager
+        self.restoreManager = restoreManager
         self.userSocketPath = FlowGateConfigStore.defaultUserSocketPath
 
         var initialConfig = configStore.loadOrDefault()
@@ -134,6 +140,11 @@ public final class FlowGateViewModel: ObservableObject {
             try? proxyManager.restoreOriginalProxies()
             systemProxyEnabled = false
         }
+
+        // Refresh the pre-takeover network baseline snapshot while nothing is managed
+        // yet, and sync the double-clickable restore script to ~/Applications.
+        refreshBaselineSnapshotIfUnmanaged()
+        _ = try? restoreManager.installUserFacingCopy()
 
         await refreshInstalledApps()
         await refreshHelperStatus()
@@ -275,6 +286,8 @@ public final class FlowGateViewModel: ObservableObject {
             if systemProxyEnabled {
                 disableSystemProxySilently()
             }
+            // Snapshot the pre-takeover baseline before utun routes hijack traffic.
+            refreshBaselineSnapshotIfUnmanaged()
             stopTrafficStream()
             rpcClient.socketPath = helperManager.helperSocketPath
             var updated = config
@@ -322,6 +335,8 @@ public final class FlowGateViewModel: ObservableObject {
                 systemProxyEnabled = false
                 return
             }
+            // Snapshot the pre-takeover baseline before touching system proxies.
+            refreshBaselineSnapshotIfUnmanaged()
             do {
                 try proxyManager.enableLocalGatewayProxy(host: host, port: port)
                 systemProxyEnabled = true
@@ -344,6 +359,49 @@ public final class FlowGateViewModel: ObservableObject {
     private func disableSystemProxySilently() {
         try? proxyManager.restoreOriginalProxies()
         systemProxyEnabled = false
+    }
+
+    /// Refreshes the pre-takeover baseline snapshot only while FlowGate holds no
+    /// takeover (no managed system proxy, no live utun stack) so the snapshot always
+    /// reflects the machine's own network state rather than FlowGate's injected one.
+    private func refreshBaselineSnapshotIfUnmanaged() {
+        let tunActive = status.running && status.mode == .utunTun
+        try? snapshotManager.refreshBaselineIfUnmanaged(
+            isSystemProxyManaged: proxyManager.isSystemProxyManaged || proxyManager.hasPendingCrashRecoveryBackup,
+            isTunActive: tunActive
+        )
+    }
+
+    // MARK: - Emergency Network Restore (断网自救)
+
+    /// Runs the bundled network-emergency-restore.command with administrator privileges.
+    /// The script kills FlowGate/flowgated processes itself, so the app may terminate
+    /// while it runs — that is the intended emergency behavior.
+    public func runEmergencyRestore() async {
+        do {
+            _ = try restoreManager.runEmergencyRestore()
+            systemProxyEnabled = false
+            isEngineConnected = false
+            status = .offline
+            showBanner(.success, "已执行紧急网络恢复：代理接管已解除、残留路由与进程已清理、DNS 缓存已刷新。")
+        } catch {
+            showBanner(.error, error.localizedDescription)
+        }
+    }
+
+    /// The user-facing double-clickable restore script location (~/Applications).
+    public func emergencyRestoreScriptURL() -> URL {
+        restoreManager.userFacingScriptURL()
+    }
+
+    /// Re-syncs the double-clickable restore script to ~/Applications on demand.
+    public func installEmergencyRestoreScript() {
+        do {
+            let dst = try restoreManager.installUserFacingCopy()
+            showBanner(.success, "已将恢复脚本放到 \(dst.path)")
+        } catch {
+            showBanner(.error, error.localizedDescription)
+        }
     }
 
     // MARK: - Config Persistence & Hot Reload

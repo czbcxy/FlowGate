@@ -468,6 +468,177 @@ final class FlowGateUnitTests: XCTestCase {
         let reachable = await missing.isReachable()
         XCTAssertFalse(reachable)
     }
+
+    // MARK: - Network Baseline Snapshot (Emergency Restore)
+
+    func testNetworkSnapshotManagerCapturesBaselineAtomically() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("fg-snap-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let snapshotURL = tempDir.appendingPathComponent("network-snapshot.json")
+        let mgr = NetworkSnapshotManager(runner: BaselineMockRunner(), snapshotURL: snapshotURL)
+
+        let snap = try mgr.captureBaseline()
+        XCTAssertEqual(snap.version, 1)
+        XCTAssertEqual(snap.services.map(\.name), ["Wi-Fi", "Ethernet"])
+        XCTAssertEqual(snap.services[0].http.server, "10.0.0.2")
+        XCTAssertEqual(snap.services[0].dnsServers, ["223.5.5.5", "8.8.8.8"])
+        XCTAssertEqual(snap.services[1].dnsServers, [])
+        XCTAssertEqual(snap.ipv4DefaultGateway, "192.168.1.1")
+        XCTAssertEqual(snap.ipv4DefaultInterface, "en0")
+
+        // File must be complete JSON with snake_case keys consumable by the restore script.
+        let raw = try String(contentsOf: snapshotURL, encoding: .utf8)
+        XCTAssertTrue(raw.contains("\"dns_servers\""))
+        XCTAssertTrue(raw.contains("\"ipv4_default_gateway\""))
+        let decoded = try FlowGateJSON.makeDecoder().decode(NetworkBaselineSnapshot.self, from: Data(raw.utf8))
+        XCTAssertEqual(decoded.services, snap.services)
+        XCTAssertEqual(decoded.ipv4DefaultGateway, snap.ipv4DefaultGateway)
+        XCTAssertEqual(decoded.createdAt.timeIntervalSince1970, snap.createdAt.timeIntervalSince1970, accuracy: 0.001)
+
+        // Owner-only permissions: the baseline may carry proxy/DNS topology details.
+        let attrs = try FileManager.default.attributesOfItem(atPath: snapshotURL.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0 & 0o777, 0o600)
+    }
+
+    func testNetworkSnapshotManagerSkipsRefreshWhileManaged() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("fg-snap2-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let snapshotURL = tempDir.appendingPathComponent("network-snapshot.json")
+        let mock = BaselineMockRunner()
+        let mgr = NetworkSnapshotManager(runner: mock, snapshotURL: snapshotURL)
+
+        // Managed proxy or live utun must NOT overwrite the preserved baseline.
+        try mgr.refreshBaselineIfUnmanaged(isSystemProxyManaged: true, isTunActive: false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: snapshotURL.path))
+        try mgr.refreshBaselineIfUnmanaged(isSystemProxyManaged: false, isTunActive: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: snapshotURL.path))
+
+        try mgr.refreshBaselineIfUnmanaged(isSystemProxyManaged: false, isTunActive: false)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: snapshotURL.path))
+    }
+
+    func testNetworkSnapshotParsingHelpers() {
+        XCTAssertEqual(
+            NetworkSnapshotManager.parseDNSServers("223.5.5.5\n8.8.8.8\n"),
+            ["223.5.5.5", "8.8.8.8"]
+        )
+        XCTAssertEqual(
+            NetworkSnapshotManager.parseDNSServers("There aren't any DNS Servers set on Wi-Fi.\n"),
+            []
+        )
+        let (gw, iface) = NetworkSnapshotManager.parseRouteGet("   route to: default\n    gateway: 192.168.1.1\n  interface: en0\n")
+        XCTAssertEqual(gw, "192.168.1.1")
+        XCTAssertEqual(iface, "en0")
+        let (gw6, if6) = NetworkSnapshotManager.parseRouteGet("route: bad address\n")
+        XCTAssertNil(gw6)
+        XCTAssertNil(if6)
+    }
+
+    // MARK: - Emergency Restore Script Packaging
+
+    func testEmergencyRestoreManagerInstallsUserFacingCopy() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("fg-restore-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+
+        // Fake .app bundle with the script inside Contents/Resources.
+        let resDir = root.appendingPathComponent("Fake.app/Contents/Resources", isDirectory: true)
+        try fm.createDirectory(at: resDir, withIntermediateDirectories: true)
+        let scriptURL = resDir.appendingPathComponent("network-emergency-restore.command")
+        try Data("#!/bin/bash\necho restore\n".utf8).write(to: scriptURL)
+        let fakeBundle = try XCTUnwrap(Bundle(url: root.appendingPathComponent("Fake.app")))
+
+        let mgr = EmergencyRestoreManager()
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let dst = try mgr.installUserFacingCopy(from: fakeBundle, homeDirectory: home)
+
+        XCTAssertEqual(dst.lastPathComponent, EmergencyRestoreManager.userFacingScriptName)
+        XCTAssertEqual(dst.deletingLastPathComponent().path, home.appendingPathComponent("Applications").path)
+        XCTAssertEqual(try String(contentsOf: dst, encoding: .utf8), "#!/bin/bash\necho restore\n")
+        let attrs = try fm.attributesOfItem(atPath: dst.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0 & 0o777, 0o755)
+
+        // Re-install refreshes the copy idempotently.
+        XCTAssertNoThrow(try mgr.installUserFacingCopy(from: fakeBundle, homeDirectory: home))
+    }
+
+    func testEmergencyRestoreManagerRunsScriptWithAdminPrivileges() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("fg-restore-run-\(UUID().uuidString)")
+        let resDir = root.appendingPathComponent("Fake.app/Contents/Resources", isDirectory: true)
+        try fm.createDirectory(at: resDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let scriptURL = resDir.appendingPathComponent("network-emergency-restore.command")
+        try Data("#!/bin/bash\nexit 0\n".utf8).write(to: scriptURL)
+        let fakeBundle = try XCTUnwrap(Bundle(url: root.appendingPathComponent("Fake.app")))
+
+        let mock = RecordingShellRunner()
+        let mgr = EmergencyRestoreManager(runner: mock)
+        let res = try mgr.runEmergencyRestore(scriptURL: mgr.bundledScriptURL(in: fakeBundle))
+
+        XCTAssertEqual(res.exitCode, 0)
+        XCTAssertEqual(mock.recordedExecutable, "/usr/bin/osascript")
+        let osa = mock.recordedArguments.joined(separator: " ")
+        XCTAssertTrue(osa.contains("do shell script"))
+        XCTAssertTrue(osa.contains("administrator privileges"))
+        XCTAssertTrue(osa.contains("network-emergency-restore.command"))
+    }
+}
+
+// Baseline-mock: answers networksetup service/proxy/DNS reads and `route -n get`.
+private final class BaselineMockRunner: ShellCommandRunning, @unchecked Sendable {
+    func run(executable: String, arguments: [String]) throws -> ShellCommandResult {
+        guard let cmd = arguments.first else {
+            return ShellCommandResult(exitCode: 0, stdout: "")
+        }
+        switch cmd {
+        case "-listallnetworkservices":
+            return ShellCommandResult(exitCode: 0, stdout: "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\nEthernet\n*Disabled Net\n")
+        case "-getwebproxy":
+            return ShellCommandResult(exitCode: 0, stdout: "Enabled: Yes\nServer: 10.0.0.2\nPort: 8080\n")
+        case "-getsecurewebproxy", "-getsocksfirewallproxy":
+            return ShellCommandResult(exitCode: 0, stdout: "Enabled: No\nServer: \nPort: 0\n")
+        case "-getdnsservers":
+            if arguments.dropFirst().first == "Wi-Fi" {
+                return ShellCommandResult(exitCode: 0, stdout: "223.5.5.5\n8.8.8.8\n")
+            }
+            return ShellCommandResult(exitCode: 0, stdout: "There aren't any DNS Servers set on Ethernet.\n")
+        case "-n":
+            // `route -n get default` / `route -n get -inet6 default`
+            if arguments.contains("-inet6") {
+                return ShellCommandResult(exitCode: 1, stdout: "", stderr: "no default")
+            }
+            return ShellCommandResult(exitCode: 0, stdout: "   route to: default\n    gateway: 192.168.1.1\n  interface: en0\n")
+        default:
+            return ShellCommandResult(exitCode: 0, stdout: "")
+        }
+    }
+}
+
+// Records the last invocation for asserting osascript construction.
+private final class RecordingShellRunner: ShellCommandRunning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _executable: String = ""
+    private var _arguments: [String] = []
+
+    var recordedExecutable: String {
+        lock.lock(); defer { lock.unlock() }; return _executable
+    }
+    var recordedArguments: [String] {
+        lock.lock(); defer { lock.unlock() }; return _arguments
+    }
+
+    func run(executable: String, arguments: [String]) throws -> ShellCommandResult {
+        lock.lock()
+        _executable = executable
+        _arguments = arguments
+        lock.unlock()
+        return ShellCommandResult(exitCode: 0, stdout: "")
+    }
 }
 
 // MARK: - Mock Shell Runner for SystemProxyManager

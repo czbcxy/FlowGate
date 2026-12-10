@@ -1,3 +1,4 @@
+import AppKit
 import FlowGateCore
 import SwiftUI
 
@@ -7,6 +8,7 @@ struct SettingsView: View {
     @State private var proxyDNSServerDraft: String = ""
     @State private var bypassDomainsDraft: String = ""
     @State private var isHelperBusy: Bool = false
+    @State private var showEmergencyRestoreConfirm: Bool = false
 
     var body: some View {
         ScrollView {
@@ -238,7 +240,49 @@ struct SettingsView: View {
                     .padding(10)
                 }
 
-                // 4. FlowGate Native JSON Config Import/Export
+                // 4. Emergency Network Restore (断网自救)
+                GroupBox("网络故障自救（一键紧急恢复网络）") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "lifepreserver")
+                                .font(.title2)
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("当代理/TUN 接管异常导致断网时，一键终止 FlowGate 全部接管并还原系统网络。")
+                                    .font(.subheadline.weight(.medium))
+                                Text("将停止 FlowGate 与 flowgated 残留进程、按接管前快照逐项还原各网络服务的代理与 DNS、清理残留路由与 utun，并刷新系统 DNS 缓存。需要一次管理员授权；执行过程中本 App 会被一并退出。双击运行副本已放在 ~/Applications/FlowGate-网络紧急恢复.command。")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+
+                        HStack(spacing: 10) {
+                            Button(role: .destructive) {
+                                showEmergencyRestoreConfirm = true
+                            } label: {
+                                Label("紧急恢复网络", systemImage: "exclamationmark.triangle.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+
+                            Button {
+                                let url = viewModel.emergencyRestoreScriptURL()
+                                if FileManager.default.fileExists(atPath: url.path) {
+                                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                                } else {
+                                    viewModel.installEmergencyRestoreScript()
+                                }
+                            } label: {
+                                Label("在访达中显示恢复脚本", systemImage: "folder")
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(10)
+                }
+
+                // 5. FlowGate Native JSON Config Import/Export
                 GroupBox("FlowGate 原生配置导入与导出（JSON Schema v1.0）") {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -266,7 +310,7 @@ struct SettingsView: View {
                     .padding(10)
                 }
 
-                // 5. Compliance & License Statement
+                // 6. Compliance & License Statement
                 GroupBox("关于 FlowGate 与洁净室合规声明") {
                     HStack(alignment: .top, spacing: 14) {
                         Image(nsImage: AppIconRenderer.makeNSImage(size: 64))
@@ -294,6 +338,14 @@ struct SettingsView: View {
         }
         .onChange(of: viewModel.config) { _, _ in
             syncDrafts()
+        }
+        .alert("确认执行紧急网络恢复？", isPresented: $showEmergencyRestoreConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("执行紧急恢复", role: .destructive) {
+                Task { await viewModel.runEmergencyRestore() }
+            }
+        } message: {
+            Text("将立即断开 FlowGate 的所有代理/TUN 接管：停止残留进程、按接管前快照还原系统代理与 DNS、清理残留路由并刷新 DNS 缓存。\n\n需要一次管理员授权；FlowGate App 与引擎进程会随之退出。如之后仍异常，可双击运行 ~/Applications/FlowGate-网络紧急恢复.command。")
         }
     }
 
