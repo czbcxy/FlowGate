@@ -56,6 +56,14 @@ public final class FlowGateViewModel: ObservableObject {
     // Navigation & layout
     @Published public var selectedSection: SidebarSection = .overview
     @Published public var timelineExpanded: Bool = true
+
+    /// 专业模式开关（默认关 = 小白模式）。只切换显示层，配置/策略/订阅完全共享。
+    @Published public var proModeEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(proModeEnabled, forKey: Self.proModeDefaultsKey)
+        }
+    }
+    public var isSimpleMode: Bool { !proModeEnabled }
     @Published public var selectedConnectionID: String?
     @Published public var includeClosedConnections: Bool = true
     @Published public var connectionSearchText: String = ""
@@ -118,6 +126,7 @@ public final class FlowGateViewModel: ObservableObject {
     private var hasBootstrapped = false
 
     private static let autoRefreshHoursDefaultsKey = "flowgate.subscriptionAutoRefreshHours"
+    private static let proModeDefaultsKey = "flowgate.proMode"
     public static let defaultAutoRefreshHours = 6
 
     public init(
@@ -146,6 +155,7 @@ public final class FlowGateViewModel: ObservableObject {
         self.subscriptionAutoRefreshHours = UserDefaults.standard
             .object(forKey: Self.autoRefreshHoursDefaultsKey) as? Int
             ?? Self.defaultAutoRefreshHours
+        self.proModeEnabled = UserDefaults.standard.bool(forKey: Self.proModeDefaultsKey)
     }
 
     // MARK: - Lifecycle
@@ -1129,6 +1139,120 @@ public final class FlowGateViewModel: ObservableObject {
         let nonUDP = config.tunnels.filter { !$0.udpEnabled }
         if nonUDP.isEmpty { return true }
         return nonUDP.allSatisfy(\.quicFastReject)
+    }
+
+    // MARK: - Simple Mode (小白模式)
+
+    /// Whether a proxy route currently exists at all (something other than
+    /// DIRECT/REJECT sits on the default target).
+    public var hasProxyTarget: Bool {
+        config.defaultTarget != "DIRECT" && config.defaultTarget != "REJECT"
+    }
+
+    /// Friendly name of the line currently carrying traffic (「不走代理」 for DIRECT).
+    public var currentLineLabel: String {
+        SimpleCopy.targetLabel(config.defaultTarget, config: config)
+    }
+
+    /// Health-check report for the current pick, when measured.
+    public var currentLineReport: DiagnosticReport? {
+        diagnosticReports[config.defaultTarget]
+    }
+
+    /// Latency of the current pick: the pinned tunnel's report, or the fastest
+    /// healthy member of the active subscription's auto-pick group.
+    public var currentLineLatencyMS: Int64? {
+        if let rep = diagnosticReports[config.defaultTarget], rep.healthy {
+            return rep.totalLatencyMS
+        }
+        if let activeID = activeSubscriptionID {
+            return tunnels(forSubscriptionID: activeID)
+                .compactMap { diagnosticReports[$0.id] }
+                .filter(\.healthy)
+                .map(\.totalLatencyMS)
+                .min()
+        }
+        return nil
+    }
+
+    /// The subscription carrying traffic (for quota/expiry display in simple mode).
+    public var activeSubscription: SubscriptionConfig? {
+        guard let id = activeSubscriptionID else { return nil }
+        return (config.subscriptions ?? []).first(where: { $0.id == id })
+    }
+
+    /// Running apps plus any app that already has an explicit simple-mode route
+    /// (so a choice stays visible even after the app quits).
+    public var simpleRoutingApps: [InstalledAppInfo] {
+        var seen = Set<String>()
+        var rows: [InstalledAppInfo] = installedApps.filter(\.isRunning)
+        for app in rows { seen.insert(app.policyMatchToken) }
+        for policy in config.policies where policy.id.hasPrefix(SimpleRouting.policyIDPrefix) {
+            for token in policy.match.processes ?? [] where !seen.contains(token) {
+                seen.insert(token)
+                rows.append(InstalledAppInfo(
+                    id: token,
+                    name: policy.name.replacingOccurrences(of: SimpleRouting.policyNamePrefix, with: ""),
+                    bundleName: token
+                ))
+            }
+        }
+        return rows
+    }
+
+    /// The explicit choice made for an app, nil = 跟着默认走.
+    public func simpleRoute(forAppToken token: String) -> SimpleRouteChoice? {
+        SimpleRouting.policy(forAppToken: token, in: config).map(SimpleRouting.routeChoice)
+    }
+
+    /// Writes (or clears, when `choice` is nil) the two-tier route for an app.
+    /// Everything it writes is an ordinary policy, fully editable in pro mode.
+    public func setSimpleRoute(forApp app: InstalledAppInfo, choice: SimpleRouteChoice?) async {
+        var updated = config
+        let token = app.policyMatchToken
+        if let choice {
+            if choice == .proxy, !hasProxyTarget {
+                showBanner(.warning, "还没有可用线路，先把服务商发你的链接贴进来。")
+                return
+            }
+            let policy = SimpleRouting.makePolicy(
+                appToken: token,
+                appName: app.name,
+                choice: choice,
+                proxyTarget: config.defaultTarget
+            )
+            if let idx = updated.policies.firstIndex(where: { $0.id == policy.id }) {
+                updated.policies[idx] = policy
+            } else {
+                updated.policies.insert(policy, at: 0)
+            }
+            await commitConfig(
+                updated,
+                successMessage: choice == .direct
+                    ? "「\(app.name)」以后不走代理。"
+                    : "「\(app.name)」以后走代理。"
+            )
+        } else {
+            updated.policies.removeAll {
+                $0.id.hasPrefix(SimpleRouting.policyIDPrefix)
+                    && ($0.match.processes ?? []).contains(token)
+            }
+            await commitConfig(updated, successMessage: "「\(app.name)」恢复跟着其他 App 走。")
+        }
+    }
+
+    /// 「出问题了？点我检查一下」: reconnects when offline, otherwise re-probes
+    /// the active service's lines and pins the fastest healthy one.
+    public func runSimpleHealthCheck() async {
+        if !isEngineConnected {
+            await connectOrStartEngine()
+            return
+        }
+        guard let activeID = activeSubscriptionID else {
+            await diagnoseAllTunnels()
+            return
+        }
+        await probeAndSelectFastestNode(subscriptionID: activeID)
     }
 
     public var filteredConnections: [ConnectionSnapshot] {

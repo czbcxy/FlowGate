@@ -45,6 +45,7 @@ struct FlowGateDesktopApp: App {
                     viewModel.openNewPolicySheet()
                 }
                 .keyboardShortcut("n", modifiers: [.command])
+                .disabled(viewModel.isSimpleMode)
             }
         }
 

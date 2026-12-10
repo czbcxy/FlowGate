@@ -5,6 +5,36 @@ struct MainSplitView: View {
     @ObservedObject var viewModel: FlowGateViewModel
 
     var body: some View {
+        Group {
+            if viewModel.isSimpleMode {
+                SimpleModeView(viewModel: viewModel)
+            } else {
+                proSplitView
+            }
+        }
+        .sheet(isPresented: $viewModel.isPolicyEditorPresented) {
+            if let draft = viewModel.policyEditorDraft {
+                PolicyEditorSheet(
+                    initialPolicy: draft,
+                    isEditingExisting: viewModel.isEditingExistingPolicy,
+                    availableTargets: viewModel.config.availableTargets,
+                    installedApps: viewModel.installedApps,
+                    onRefreshApps: {
+                        Task { await viewModel.refreshInstalledApps() }
+                    },
+                    onSave: { saved in
+                        viewModel.isPolicyEditorPresented = false
+                        Task { await viewModel.upsertPolicy(saved) }
+                    },
+                    onCancel: {
+                        viewModel.isPolicyEditorPresented = false
+                    }
+                )
+            }
+        }
+    }
+
+    private var proSplitView: some View {
         NavigationSplitView {
             List(SidebarSection.allCases, selection: $viewModel.selectedSection) { section in
                 Label(section.title, systemImage: section.iconName)
@@ -75,26 +105,6 @@ struct MainSplitView: View {
                 .help("展开或收起底部实时流向时间线")
             }
         }
-        .sheet(isPresented: $viewModel.isPolicyEditorPresented) {
-            if let draft = viewModel.policyEditorDraft {
-                PolicyEditorSheet(
-                    initialPolicy: draft,
-                    isEditingExisting: viewModel.isEditingExistingPolicy,
-                    availableTargets: viewModel.config.availableTargets,
-                    installedApps: viewModel.installedApps,
-                    onRefreshApps: {
-                        Task { await viewModel.refreshInstalledApps() }
-                    },
-                    onSave: { saved in
-                        viewModel.isPolicyEditorPresented = false
-                        Task { await viewModel.upsertPolicy(saved) }
-                    },
-                    onCancel: {
-                        viewModel.isPolicyEditorPresented = false
-                    }
-                )
-            }
-        }
     }
 }
 
@@ -125,7 +135,7 @@ private struct SidebarStatusFooter: View {
     }
 }
 
-private struct BannerStrip: View {
+struct BannerStrip: View {
     let banner: BannerMessage
     let onDismiss: () -> Void
 
