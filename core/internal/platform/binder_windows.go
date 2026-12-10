@@ -68,6 +68,7 @@ type windowsRoute struct {
 	prefixLength uint8
 	metric       uint32
 	loopback     bool
+	nextHop      netip.Addr
 }
 
 // virtualSwitchKeywords identifies common hypervisor / container / virtual
@@ -477,6 +478,7 @@ func listWindowsDefaultRoutes() ([]windowsRoute, error) {
 			if row.DestinationPrefix.PrefixLength != 0 {
 				continue
 			}
+			nh, _ := rawSockaddrInetToAddr(&row.NextHop)
 			out = append(out, windowsRoute{
 				family:       family,
 				ifIndex:      row.InterfaceIndex,
@@ -484,6 +486,7 @@ func listWindowsDefaultRoutes() ([]windowsRoute, error) {
 				prefixLength: row.DestinationPrefix.PrefixLength,
 				metric:       row.Metric,
 				loopback:     row.Loopback != 0,
+				nextHop:      nh,
 			})
 		}
 		windows.FreeMibTable(unsafe.Pointer(tbl))
