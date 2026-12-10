@@ -26,6 +26,8 @@ public interface ILocalDaemonLauncher
 
 public sealed class ProcessLocalDaemonLauncher : ILocalDaemonLauncher
 {
+    private static readonly char[] IllegalArgumentChars = ['"', '\r', '\n', '\0'];
+
     private readonly object _lock = new();
     private Process? _ownedProcess;
 
@@ -40,20 +42,52 @@ public sealed class ProcessLocalDaemonLauncher : ILocalDaemonLauncher
         }
     }
 
-    public static string BuildLocalGatewayArguments(string? pipePath = null, string? configPath = null)
+    internal static void ValidateNoIllegalArgumentChars(string? value, string paramName)
     {
+        if (value is not null && value.IndexOfAny(IllegalArgumentChars) >= 0)
+        {
+            throw new ArgumentException(
+                $"{paramName} contains illegal characters (double quote, newline, or NUL).",
+                paramName);
+        }
+    }
+
+    public static IReadOnlyList<string> BuildLocalGatewayArgumentList(string? pipePath = null, string? configPath = null)
+    {
+        ValidateNoIllegalArgumentChars(pipePath, nameof(pipePath));
+        ValidateNoIllegalArgumentChars(configPath, nameof(configPath));
+
         var args = new List<string> { "-mode", "local_gateway" };
         if (!string.IsNullOrWhiteSpace(pipePath))
         {
             args.Add("-socket");
-            args.Add($"\"{pipePath.Trim()}\"");
+            args.Add(pipePath.Trim());
         }
         if (!string.IsNullOrWhiteSpace(configPath))
         {
             args.Add("-config");
-            args.Add($"\"{configPath.Trim()}\"");
+            args.Add(configPath.Trim());
         }
-        return string.Join(' ', args);
+        return args;
+    }
+
+    public static string BuildLocalGatewayArguments(string? pipePath = null, string? configPath = null)
+    {
+        var list = BuildLocalGatewayArgumentList(pipePath, configPath);
+        var formatted = new List<string>(list.Count);
+        for (var i = 0; i < list.Count; i++)
+        {
+            var token = list[i];
+            if (i > 0 && (list[i - 1] == "-socket" || list[i - 1] == "-config"))
+            {
+                formatted.Add($"\"{token}\"");
+            }
+            else
+            {
+                formatted.Add(token);
+            }
+        }
+        return string.Join(' ', formatted);
     }
 
     public Task<LocalDaemonLaunchResult> StartLocalGatewayAsync(
@@ -63,6 +97,8 @@ public sealed class ProcessLocalDaemonLauncher : ILocalDaemonLauncher
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        ValidateNoIllegalArgumentChars(daemonExecutablePath, nameof(daemonExecutablePath));
+        var argList = BuildLocalGatewayArgumentList(pipePath, configPath);
 
         if (string.IsNullOrWhiteSpace(daemonExecutablePath) || !File.Exists(daemonExecutablePath))
         {
@@ -83,12 +119,15 @@ public sealed class ProcessLocalDaemonLauncher : ILocalDaemonLauncher
         {
             var psi = new ProcessStartInfo
             {
-                FileName = daemonExecutablePath,
-                Arguments = BuildLocalGatewayArguments(pipePath, configPath),
-                WorkingDirectory = Path.GetDirectoryName(daemonExecutablePath) ?? AppContext.BaseDirectory,
+                FileName = daemonExecutablePath.Trim(),
+                WorkingDirectory = Path.GetDirectoryName(daemonExecutablePath.Trim()) ?? AppContext.BaseDirectory,
                 UseShellExecute = false,
                 CreateNoWindow = true,
             };
+            foreach (var arg in argList)
+            {
+                psi.ArgumentList.Add(arg);
+            }
 
             var proc = Process.Start(psi);
             if (proc is null)

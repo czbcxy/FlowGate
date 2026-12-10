@@ -462,25 +462,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
             var svcSnap = await _serviceCoordinator.RefreshStateAsync(cancellationToken).ConfigureAwait(false);
             if (svcSnap.State != DaemonServiceState.Running)
             {
-                // Release the per-user Named Pipe if a user-mode flowgated.exe is holding it.
-                if (_localDaemonLauncher.IsRunningOwnedProcess || IsDaemonConnected)
-                {
-                    try
+                // Safely shut down any owned or foreign user-mode flowgated.exe and wait
+                // (> 8s) for the per-user Named Pipe to be released before invoking SCM.
+                svcSnap = await _serviceCoordinator.TransitionFromUserDaemonToServiceAsync(
+                    isPipeOccupiedAsync: async ct =>
+                        _localDaemonLauncher.IsRunningOwnedProcess ||
+                        await _rpcClient.IsReachableAsync(ct).ConfigureAwait(false),
+                    shutdownExistingDaemonAsync: async ct =>
                     {
-                        await _rpcClient.ShutdownAsync(cancellationToken).ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // Ignore RPC shutdown errors if the user-mode process already exited.
-                    }
-                    await _localDaemonLauncher.StopOwnedProcessAsync(cancellationToken).ConfigureAwait(false);
-                    IsDaemonConnected = false;
-                }
-
-                // One-time UAC install/start of FlowGateDaemon (-service -allowed-sid <UserSID>).
-                svcSnap = svcSnap.State == DaemonServiceState.Stopped
-                    ? await _serviceCoordinator.StartServiceAsync(cancellationToken).ConfigureAwait(false)
-                    : await _serviceCoordinator.InstallAndStartAsync(cancellationToken).ConfigureAwait(false);
+                        await _rpcClient.ShutdownAsync(ct).ConfigureAwait(false);
+                        IsDaemonConnected = false;
+                    },
+                    stopOwnedProcessAsync: ct => _localDaemonLauncher.StopOwnedProcessAsync(ct),
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
 
                 if (svcSnap.State != DaemonServiceState.Running)
                 {

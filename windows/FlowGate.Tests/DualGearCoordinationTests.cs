@@ -362,4 +362,77 @@ public sealed class DualGearCoordinationTests
         Assert.False(vm.IsTunMode);
         Assert.Empty(rpc.SwitchModeHistory);
     }
+
+    [Fact]
+    public async Task LauncherAndServiceBuilder_RejectQuotesNewlinesAndNulInPathsAndArgs()
+    {
+        const string validExe = @"C:\Program Files\FlowGate\flowgated.exe";
+        const string validSid = "S-1-5-21-100-200-300-1001";
+        var badValues = new[]
+        {
+            "C:\\Bad\"Path\\flowgated.exe",
+            "value\" --inject",
+            "line1\r\nline2",
+            "has\0nul",
+        };
+
+        var launcher = new ProcessLocalDaemonLauncher();
+        foreach (var bad in badValues)
+        {
+            Assert.Throws<ArgumentException>(() => ProcessLocalDaemonLauncher.BuildLocalGatewayArguments(pipePath: bad));
+            Assert.Throws<ArgumentException>(() => ProcessLocalDaemonLauncher.BuildLocalGatewayArguments(configPath: bad));
+            Assert.Throws<ArgumentException>(() => ProcessLocalDaemonLauncher.BuildLocalGatewayArgumentList(pipePath: bad));
+            Assert.Throws<ArgumentException>(() => ProcessLocalDaemonLauncher.BuildLocalGatewayArgumentList(configPath: bad));
+            await Assert.ThrowsAsync<ArgumentException>(() => launcher.StartLocalGatewayAsync(daemonExecutablePath: bad));
+            await Assert.ThrowsAsync<ArgumentException>(() => launcher.StartLocalGatewayAsync(validExe, pipePath: bad));
+            await Assert.ThrowsAsync<ArgumentException>(() => launcher.StartLocalGatewayAsync(validExe, configPath: bad));
+
+            Assert.Throws<ArgumentException>(() => ServiceCommandBuilder.BuildServiceBinPath(bad, validSid));
+            Assert.Throws<ArgumentException>(() => ServiceCommandBuilder.BuildServiceBinPath(validExe, validSid, configPath: bad));
+            Assert.Throws<ArgumentException>(() => ServiceCommandBuilder.BuildServiceBinPath(validExe, bad));
+            Assert.Throws<ArgumentException>(() => ServiceCommandBuilder.BuildInstallAndStartCmdArguments(bad, validExe, validSid));
+            Assert.Throws<ArgumentException>(() => ServiceCommandBuilder.BuildStageAndInstallCmdArguments("FlowGateDaemon", bad, @"C:\ProgramData\FlowGate\bin", validSid));
+            Assert.Throws<ArgumentException>(() => ServiceCommandBuilder.BuildStageAndInstallCmdArguments("FlowGateDaemon", validExe, bad, validSid));
+            Assert.Throws<ArgumentException>(() => ServiceCommandBuilder.BuildServiceControlArguments("start", bad));
+            Assert.Throws<ArgumentException>(() => ServiceCommandBuilder.BuildServiceControlArguments("stop", bad));
+        }
+    }
+
+    [Fact]
+    public void BinaryLocator_ResolvesRootAndMsixBinLayout_AndStagesWindowsAppsForService()
+    {
+        const string msixRoot = @"C:\Program Files\WindowsApps\FlowGate.WindowsClient_0.3.0.0_x64__abc123";
+        var msixDaemon = Path.Combine(msixRoot, "Bin", "flowgated.exe");
+        var msixWintun = Path.Combine(msixRoot, "Bin", "wintun.dll");
+
+        // 1. MSIX Bin\ layout resolved when root lacks flowgated.exe.
+        var resolvedMsix = FlowGateBinaryLocator.ResolveDaemonExecutablePath(
+            baseDirectory: msixRoot,
+            fileExists: p => string.Equals(p, msixDaemon, StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(msixDaemon, resolvedMsix);
+        Assert.Equal(msixWintun, FlowGateBinaryLocator.ResolveWintunDllPath(resolvedMsix));
+        Assert.True(FlowGateBinaryLocator.IsInsideWindowsApps(resolvedMsix));
+
+        // 2. Root layout preferred when present.
+        const string portableRoot = @"D:\Tools\FlowGate";
+        var rootDaemon = Path.Combine(portableRoot, "flowgated.exe");
+        var resolvedPortable = FlowGateBinaryLocator.ResolveDaemonExecutablePath(
+            baseDirectory: portableRoot,
+            fileExists: p => string.Equals(p, rootDaemon, StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(rootDaemon, resolvedPortable);
+        Assert.False(FlowGateBinaryLocator.IsInsideWindowsApps(resolvedPortable));
+
+        // 3. Staged MSIX service install copies flowgated.exe & wintun.dll into %ProgramData%\FlowGate\bin.
+        const string deployDir = @"C:\ProgramData\FlowGate\bin";
+        var stagedCmd = ServiceCommandBuilder.BuildStageAndInstallCmdArguments(
+            "FlowGateDaemon",
+            msixDaemon,
+            deployDir,
+            "S-1-5-21-100-200-300-1001");
+        Assert.Contains($"copy /Y \"{msixDaemon}\"", stagedCmd);
+        Assert.Contains($"copy /Y \"{msixWintun}\"", stagedCmd);
+        Assert.Contains(Path.Combine(deployDir, "flowgated.exe"), stagedCmd);
+        Assert.Contains("-service -allowed-sid S-1-5-21-100-200-300-1001", stagedCmd);
+        Assert.Contains("sc.exe start \"FlowGateDaemon\"", stagedCmd);
+    }
 }

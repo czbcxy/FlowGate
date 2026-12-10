@@ -3,7 +3,9 @@
 package platform
 
 import (
+	"bytes"
 	"errors"
+	"log"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -463,6 +465,83 @@ func TestWindowsTunDeviceConfigureRoutesRollsBackOnSplitError(t *testing.T) {
 	// Every previously created route (bypass + 0.0.0.0/1) must be rolled back!
 	if len(routeOps.deletedRoutes) != len(routeOps.createdRoutes) {
 		t.Fatalf("rollback mismatch: created %d routes, deleted %d routes", len(routeOps.createdRoutes), len(routeOps.deletedRoutes))
+	}
+}
+
+func TestWindowsTunDeviceBypassFailureLogsWarningAndAbortsOnCriticalTunnelHost(t *testing.T) {
+	// 1. Non-critical RFC1918 bypass route failure must log a clear warning with
+	//    CIDR and error reason rather than silently discarding it, while allowing
+	//    remaining routes to complete.
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	statePath1 := filepath.Join(t.TempDir(), "rfc1918-warn.json")
+	backend1 := newFakeWintunBackend(t)
+	ops1 := &fakeWindowsRouteOps{
+		phys4:          physicalGateway{nextHop: netip.MustParseAddr("192.168.1.1"), luid: 1001, ifIndex: 12},
+		failCreateCIDR: "10.0.0.0/8",
+	}
+	dev1, err := openWindowsTunWithDeps(TunConfig{MTU: 1500, StatePath: statePath1}, backend1, ops1, waitForWindowsEvents)
+	if err != nil {
+		t.Fatalf("openWindowsTunWithDeps(1): %v", err)
+	}
+	defer dev1.Close()
+
+	if err := dev1.ConfigureRoutes(TunConfig{
+		MTU:           1500,
+		IPv4CIDR:      "198.18.0.1/15",
+		AutoRoute:     true,
+		BypassRFC1918: true,
+		BypassCIDRs:   []string{"203.0.113.10/32"},
+		StatePath:     statePath1,
+	}); err != nil {
+		t.Fatalf("ConfigureRoutes should succeed when only RFC1918 bypass fails: %v", err)
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "10.0.0.0/8") || !strings.Contains(logged, "simulated CreateIpForwardEntry2 failure") {
+		t.Fatalf("expected warning log containing failed bypass CIDR and reason, got: %q", logged)
+	}
+
+	// 2. Critical tunnel server /32 bypass route failure must log an error, roll
+	//    back previously installed bypass routes, and abort BEFORE installing
+	//    split-mask hijack routes (preventing TUN routing self-loop!).
+	logBuf.Reset()
+	statePath2 := filepath.Join(t.TempDir(), "critical-bypass.json")
+	backend2 := newFakeWintunBackend(t)
+	ops2 := &fakeWindowsRouteOps{
+		phys4:          physicalGateway{nextHop: netip.MustParseAddr("192.168.1.1"), luid: 1001, ifIndex: 12},
+		failCreateCIDR: "203.0.113.10/32",
+	}
+	dev2, err := openWindowsTunWithDeps(TunConfig{MTU: 1500, StatePath: statePath2}, backend2, ops2, waitForWindowsEvents)
+	if err != nil {
+		t.Fatalf("openWindowsTunWithDeps(2): %v", err)
+	}
+	defer dev2.Close()
+
+	err = dev2.ConfigureRoutes(TunConfig{
+		MTU:           1500,
+		IPv4CIDR:      "198.18.0.1/15",
+		AutoRoute:     true,
+		BypassRFC1918: true,
+		BypassCIDRs:   []string{"203.0.113.10/32"},
+		StatePath:     statePath2,
+	})
+	if err == nil || !strings.Contains(err.Error(), "203.0.113.10/32") {
+		t.Fatalf("expected ConfigureRoutes to fail on critical /32 tunnel bypass error, got: %v", err)
+	}
+	for _, r := range ops2.createdRoutes {
+		if r.CIDR == "0.0.0.0/1" || r.CIDR == "128.0.0.0/1" {
+			t.Fatalf("split-mask route %s must NOT be installed when critical /32 bypass failed", r.CIDR)
+		}
+	}
+	if len(ops2.deletedRoutes) != len(ops2.createdRoutes) {
+		t.Fatalf("critical bypass rollback mismatch: created=%d deleted=%d", len(ops2.createdRoutes), len(ops2.deletedRoutes))
+	}
+	logged2 := logBuf.String()
+	if !strings.Contains(logged2, "203.0.113.10/32") || !strings.Contains(logged2, "self-loop") {
+		t.Fatalf("expected error log mentioning critical CIDR and self-loop prevention, got: %q", logged2)
 	}
 }
 

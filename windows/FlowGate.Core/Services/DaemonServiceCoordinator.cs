@@ -80,6 +80,27 @@ public static class ServiceCommandBuilder
 {
     private const ulong MaxSidAuthority = (1UL << 48) - 1;
     private const int MaxSidSubAuthorities = 15;
+    private static readonly char[] IllegalPathChars = ['"', '\r', '\n', '\0'];
+    private static readonly char[] IllegalServiceNameChars = ['"', '&', '|', ';', '\r', '\n', '\0'];
+
+    internal static void ValidateNoIllegalPathChars(string value, string paramName)
+    {
+        if (value.IndexOfAny(IllegalPathChars) >= 0)
+        {
+            throw new ArgumentException(
+                $"{paramName} contains illegal characters (double quote, newline, or NUL).",
+                paramName);
+        }
+    }
+
+    public static string ValidateServiceName(string serviceName)
+    {
+        if (string.IsNullOrWhiteSpace(serviceName) || serviceName.IndexOfAny(IllegalServiceNameChars) >= 0)
+        {
+            throw new ArgumentException($"Invalid Windows service name: {serviceName}", nameof(serviceName));
+        }
+        return serviceName.Trim();
+    }
 
     private static readonly HashSet<string> BroadWellKnownSids = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -158,10 +179,7 @@ public static class ServiceCommandBuilder
             throw new ArgumentException("Daemon executable path must not be empty.", nameof(daemonExecutablePath));
         }
         var exe = daemonExecutablePath.Trim();
-        if (exe.IndexOfAny(['"', '\r', '\n', '\0']) >= 0)
-        {
-            throw new ArgumentException("Daemon executable path contains illegal characters.", nameof(daemonExecutablePath));
-        }
+        ValidateNoIllegalPathChars(exe, nameof(daemonExecutablePath));
 
         if (!TryValidateAllowedUserSid(allowedUserSid, out var canonicalSid, out var sidError))
         {
@@ -172,10 +190,7 @@ public static class ServiceCommandBuilder
         if (!string.IsNullOrWhiteSpace(configPath))
         {
             var cfg = configPath.Trim();
-            if (cfg.IndexOfAny(['"', '\r', '\n', '\0']) >= 0)
-            {
-                throw new ArgumentException("Config path contains illegal characters.", nameof(configPath));
-            }
+            ValidateNoIllegalPathChars(cfg, nameof(configPath));
             binPath += $" -config \"{cfg}\"";
         }
         return binPath;
@@ -192,13 +207,60 @@ public static class ServiceCommandBuilder
         string allowedUserSid,
         string? configPath = null)
     {
-        if (string.IsNullOrWhiteSpace(serviceName) || serviceName.IndexOfAny(['"', '&', '|', ';', '\r', '\n']) >= 0)
-        {
-            throw new ArgumentException($"Invalid Windows service name: {serviceName}", nameof(serviceName));
-        }
+        var validatedServiceName = ValidateServiceName(serviceName);
         var binPath = BuildServiceBinPath(daemonExecutablePath, allowedUserSid, configPath);
         var escapedBinPath = binPath.Replace("\"", "\\\"");
-        return $"/c (sc.exe create \"{serviceName}\" binPath= \"{escapedBinPath}\" start= auto DisplayName= \"FlowGate Network Service\" || sc.exe config \"{serviceName}\" binPath= \"{escapedBinPath}\" start= auto DisplayName= \"FlowGate Network Service\") && sc.exe failure \"{serviceName}\" reset= 86400 actions= restart/5000/restart/10000/\"\"/0 && sc.exe start \"{serviceName}\"";
+        return $"/c (sc.exe create \"{validatedServiceName}\" binPath= \"{escapedBinPath}\" start= auto DisplayName= \"FlowGate Network Service\" || sc.exe config \"{validatedServiceName}\" binPath= \"{escapedBinPath}\" start= auto DisplayName= \"FlowGate Network Service\") && sc.exe failure \"{validatedServiceName}\" reset= 86400 actions= restart/5000/restart/10000/\"\"/0 && sc.exe start \"{validatedServiceName}\"";
+    }
+
+    /// <summary>
+    /// Builds the elevated cmd.exe /c command used when FlowGate runs from an MSIX
+    /// <c>WindowsApps</c> directory: copies <c>flowgated.exe</c> and its sibling
+    /// <c>wintun.dll</c> into a stable service directory (e.g.
+    /// <c>%ProgramData%\FlowGate\bin</c>) so <c>LocalSystem</c> avoids WindowsApps
+    /// ACL and versioned-path issues, then registers and starts the service.
+    /// </summary>
+    public static string BuildStageAndInstallCmdArguments(
+        string serviceName,
+        string sourceDaemonExecutablePath,
+        string serviceDeploymentDir,
+        string allowedUserSid,
+        string? configPath = null)
+    {
+        var validatedServiceName = ValidateServiceName(serviceName);
+        if (string.IsNullOrWhiteSpace(sourceDaemonExecutablePath))
+        {
+            throw new ArgumentException("Source daemon executable path must not be empty.", nameof(sourceDaemonExecutablePath));
+        }
+        if (string.IsNullOrWhiteSpace(serviceDeploymentDir))
+        {
+            throw new ArgumentException("Service deployment directory must not be empty.", nameof(serviceDeploymentDir));
+        }
+
+        var srcExe = sourceDaemonExecutablePath.Trim();
+        var deployDir = serviceDeploymentDir.Trim();
+        ValidateNoIllegalPathChars(srcExe, nameof(sourceDaemonExecutablePath));
+        ValidateNoIllegalPathChars(deployDir, nameof(serviceDeploymentDir));
+
+        var srcWintun = ResolveSiblingWintunDllPath(srcExe);
+        ValidateNoIllegalPathChars(srcWintun, nameof(sourceDaemonExecutablePath));
+
+        var stagedExe = Path.Combine(deployDir, FlowGateBinaryLocator.DaemonFileName);
+        var stagedWintun = Path.Combine(deployDir, FlowGateBinaryLocator.WintunFileName);
+        var binPath = BuildServiceBinPath(stagedExe, allowedUserSid, configPath);
+        var escapedBinPath = binPath.Replace("\"", "\\\"");
+
+        return $"/c (sc.exe stop \"{validatedServiceName}\" >nul 2>&1 || ver >nul) && if not exist \"{deployDir}\" mkdir \"{deployDir}\" && copy /Y \"{srcExe}\" \"{stagedExe}\" >nul && (if exist \"{srcWintun}\" copy /Y \"{srcWintun}\" \"{stagedWintun}\" >nul) && (sc.exe create \"{validatedServiceName}\" binPath= \"{escapedBinPath}\" start= auto DisplayName= \"FlowGate Network Service\" || sc.exe config \"{validatedServiceName}\" binPath= \"{escapedBinPath}\" start= auto DisplayName= \"FlowGate Network Service\") && sc.exe failure \"{validatedServiceName}\" reset= 86400 actions= restart/5000/restart/10000/\"\"/0 && sc.exe start \"{validatedServiceName}\"";
+    }
+
+    public static string BuildServiceControlArguments(string verb, string serviceName)
+    {
+        if (verb != "start" && verb != "stop")
+        {
+            throw new ArgumentException($"Unsupported sc.exe verb: {verb}", nameof(verb));
+        }
+        var validatedServiceName = ValidateServiceName(serviceName);
+        return $"{verb} \"{validatedServiceName}\"";
     }
 
     /// <summary>
@@ -240,11 +302,20 @@ public sealed class DaemonServiceCoordinator
 {
     public const string DefaultServiceName = "FlowGateDaemon";
 
+    /// <summary>
+    /// Upper bound (&gt; 8s) to wait for an existing/foreign user-mode flowgated.exe
+    /// process to release the per-user Named Pipe after ShutdownAsync before
+    /// installing or starting the FlowGateDaemon Windows service.
+    /// </summary>
+    public static readonly TimeSpan DefaultPipeReleaseTimeout = TimeSpan.FromSeconds(10);
+
     private readonly IServiceControlBackend _backend;
     private readonly string _serviceName;
     private readonly Func<string?> _resolveDaemonExecutablePath;
     private readonly Func<string?> _resolveCurrentUserSid;
     private readonly Func<string, bool> _fileExists;
+    private readonly Func<DateTimeOffset> _clock;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
 
     public DaemonServiceSnapshot Current { get; private set; }
 
@@ -255,27 +326,24 @@ public sealed class DaemonServiceCoordinator
         string serviceName = DefaultServiceName,
         Func<string?>? resolveDaemonExecutablePath = null,
         Func<string?>? resolveCurrentUserSid = null,
-        Func<string, bool>? fileExists = null)
+        Func<string, bool>? fileExists = null,
+        Func<DateTimeOffset>? clock = null,
+        Func<TimeSpan, CancellationToken, Task>? delayAsync = null)
     {
         _backend = backend ?? new WindowsServiceControlBackend();
         _serviceName = string.IsNullOrWhiteSpace(serviceName) ? DefaultServiceName : serviceName;
         _resolveDaemonExecutablePath = resolveDaemonExecutablePath ?? ResolveDefaultDaemonExecutablePath;
         _resolveCurrentUserSid = resolveCurrentUserSid ?? ResolveDefaultCurrentUserSid;
         _fileExists = fileExists ?? File.Exists;
+        _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _delayAsync = delayAsync ?? ((delay, ct) => Task.Delay(delay, ct));
         Current = BuildSnapshot(DaemonServiceState.Unknown, null);
     }
 
     public string? ResolveDaemonExecutablePath() => _resolveDaemonExecutablePath();
 
-    public string? ResolveWintunDllPath()
-    {
-        var daemonPath = _resolveDaemonExecutablePath();
-        if (string.IsNullOrWhiteSpace(daemonPath))
-        {
-            return null;
-        }
-        return ServiceCommandBuilder.ResolveSiblingWintunDllPath(daemonPath);
-    }
+    public string? ResolveWintunDllPath() =>
+        FlowGateBinaryLocator.ResolveWintunDllPath(_resolveDaemonExecutablePath(), fileExists: _fileExists);
 
     public bool IsWintunAvailable() => ValidateWintunReady() is null;
 
@@ -381,6 +449,129 @@ public sealed class DaemonServiceCoordinator
             cancellationToken).ConfigureAwait(false);
 
         return await HandleElevatedResultAsync(result, "停止服务", cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Polls with bounded backoff until an existing/foreign user-mode daemon
+    /// releases the per-user Named Pipe, up to <paramref name="timeout"/>
+    /// (defaults to 10s, strictly &gt; 8s).
+    /// </summary>
+    public async Task<bool> WaitForPipeReleaseAsync(
+        Func<CancellationToken, Task<bool>> isPipeOccupiedAsync,
+        TimeSpan? timeout = null,
+        TimeSpan? initialPollInterval = null,
+        TimeSpan? maxPollInterval = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(isPipeOccupiedAsync);
+
+        var effectiveTimeout = timeout ?? DefaultPipeReleaseTimeout;
+        if (effectiveTimeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(timeout), "Pipe release timeout must be positive.");
+        }
+
+        var pollInterval = initialPollInterval ?? TimeSpan.FromMilliseconds(150);
+        if (pollInterval <= TimeSpan.Zero)
+        {
+            pollInterval = TimeSpan.FromMilliseconds(50);
+        }
+        var maxInterval = maxPollInterval ?? TimeSpan.FromMilliseconds(800);
+        if (maxInterval < pollInterval)
+        {
+            maxInterval = pollInterval;
+        }
+
+        var deadline = _clock() + effectiveTimeout;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!await isPipeOccupiedAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return true;
+            }
+
+            var remaining = deadline - _clock();
+            if (remaining <= TimeSpan.Zero)
+            {
+                return false;
+            }
+
+            var step = pollInterval <= remaining ? pollInterval : remaining;
+            await _delayAsync(step, cancellationToken).ConfigureAwait(false);
+
+            var nextMs = Math.Min(maxInterval.TotalMilliseconds, pollInterval.TotalMilliseconds * 1.5);
+            pollInterval = TimeSpan.FromMilliseconds(nextMs);
+        }
+    }
+
+    /// <summary>
+    /// Safely transitions from an existing or foreign user-mode daemon occupying
+    /// the Named Pipe to the <c>FlowGateDaemon</c> Windows service:
+    /// sends shutdown, stops any owned child process, waits up to
+    /// <paramref name="pipeReleaseTimeout"/> (default 10s, &gt; 8s) for the pipe to
+    /// be released, and ONLY then installs/starts the Windows service. If the old
+    /// daemon still holds the pipe after timeout, aborts with an explicit actionable
+    /// failure state instead of blindly colliding in SCM.
+    /// </summary>
+    public async Task<DaemonServiceSnapshot> TransitionFromUserDaemonToServiceAsync(
+        Func<CancellationToken, Task<bool>> isPipeOccupiedAsync,
+        Func<CancellationToken, Task> shutdownExistingDaemonAsync,
+        Func<CancellationToken, Task>? stopOwnedProcessAsync = null,
+        TimeSpan? pipeReleaseTimeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(isPipeOccupiedAsync);
+        ArgumentNullException.ThrowIfNull(shutdownExistingDaemonAsync);
+
+        var svcSnap = await RefreshStateAsync(cancellationToken).ConfigureAwait(false);
+        if (svcSnap.State == DaemonServiceState.Running)
+        {
+            return svcSnap;
+        }
+
+        var effectiveTimeout = pipeReleaseTimeout ?? DefaultPipeReleaseTimeout;
+        if (await isPipeOccupiedAsync(cancellationToken).ConfigureAwait(false))
+        {
+            SetSnapshot(BuildSnapshot(
+                DaemonServiceState.Starting,
+                "检测到既有用户态 flowgated.exe 正在占用命名管道，正在等待其平滑退出并释放管道..."));
+
+            try
+            {
+                await shutdownExistingDaemonAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Existing daemon may already be exiting or closing the pipe.
+            }
+
+            if (stopOwnedProcessAsync is not null)
+            {
+                await stopOwnedProcessAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            var released = await WaitForPipeReleaseAsync(
+                isPipeOccupiedAsync,
+                timeout: effectiveTimeout,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            if (!released)
+            {
+                return SetSnapshot(BuildSnapshot(
+                    DaemonServiceState.Failed,
+                    $"等待既有用户态 flowgated.exe 释放命名管道超时（已等待 {effectiveTimeout.TotalSeconds:0.#} 秒），" +
+                    $"为避免与 {_serviceName} 服务发生管道冲突已中止启动。请在任务管理器中结束残留的 flowgated.exe 进程后重试。"));
+            }
+        }
+        else if (stopOwnedProcessAsync is not null)
+        {
+            await stopOwnedProcessAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return svcSnap.State == DaemonServiceState.Stopped
+            ? await StartServiceAsync(cancellationToken).ConfigureAwait(false)
+            : await InstallAndStartAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<DaemonServiceSnapshot> HandleElevatedResultAsync(
@@ -500,12 +691,8 @@ public sealed class DaemonServiceCoordinator
             LastError: null),
     };
 
-    private static string? ResolveDefaultDaemonExecutablePath()
-    {
-        var baseDir = AppContext.BaseDirectory;
-        var candidate = Path.Combine(baseDir, "flowgated.exe");
-        return File.Exists(candidate) ? candidate : null;
-    }
+    private static string? ResolveDefaultDaemonExecutablePath() =>
+        FlowGateBinaryLocator.ResolveDaemonExecutablePath();
 
     private static string? ResolveDefaultCurrentUserSid()
     {
@@ -626,20 +813,26 @@ public sealed class WindowsServiceControlBackend : IServiceControlBackend
                         sidError ?? "无法获取当前 Windows 用户 SID，无法安全注册服务命名管道权限。");
                 }
                 fileName = "cmd.exe";
-                arguments = ServiceCommandBuilder.BuildInstallAndStartCmdArguments(
-                    serviceName,
-                    daemonExecutablePath!,
-                    canonicalSid);
+                arguments = FlowGateBinaryLocator.IsInsideWindowsApps(daemonExecutablePath)
+                    ? ServiceCommandBuilder.BuildStageAndInstallCmdArguments(
+                        serviceName,
+                        daemonExecutablePath!,
+                        FlowGateBinaryLocator.GetServiceDeploymentDirectory(),
+                        canonicalSid)
+                    : ServiceCommandBuilder.BuildInstallAndStartCmdArguments(
+                        serviceName,
+                        daemonExecutablePath!,
+                        canonicalSid);
                 break;
 
             case ElevatedServiceAction.Start:
                 fileName = "sc.exe";
-                arguments = $"start \"{serviceName}\"";
+                arguments = ServiceCommandBuilder.BuildServiceControlArguments("start", serviceName);
                 break;
 
             case ElevatedServiceAction.Stop:
                 fileName = "sc.exe";
-                arguments = $"stop \"{serviceName}\"";
+                arguments = ServiceCommandBuilder.BuildServiceControlArguments("stop", serviceName);
                 break;
 
             default:
