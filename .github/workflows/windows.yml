@@ -1,0 +1,82 @@
+name: Windows CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/windows-*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  go-windows:
+    name: Go Core (windows-latest)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Go from core/go.mod
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: core/go.mod
+          cache-dependency-path: core/go.sum
+
+      - name: Go vet
+        shell: pwsh
+        run: |
+          Set-Location core
+          go vet ./...
+
+      - name: Go platform, RPC & compliance tests (verbose)
+        shell: pwsh
+        run: |
+          Set-Location core
+          go test -v -count=1 ./internal/platform/... ./internal/rpc/... ./internal/compliance/...
+
+      - name: Go full test suite
+        shell: pwsh
+        run: |
+          Set-Location core
+          go test -count=1 ./...
+
+      - name: Build flowgated.exe
+        shell: pwsh
+        run: |
+          Set-Location core
+          go build -o ../dist/flowgated.exe ./cmd/flowgated
+
+  dotnet-winui:
+    name: .NET 8 & WinUI 3 Desktop (windows-latest)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Restore & build FlowGate.Core and FlowGate.Tests
+        shell: pwsh
+        run: |
+          dotnet restore windows/FlowGate.Tests/FlowGate.Tests.csproj
+          dotnet build windows/FlowGate.Core/FlowGate.Core.csproj -c Release --no-restore
+          dotnet build windows/FlowGate.Tests/FlowGate.Tests.csproj -c Release --no-restore
+
+      - name: Run FlowGate.Tests (xUnit)
+        shell: pwsh
+        run: |
+          dotnet test windows/FlowGate.Tests/FlowGate.Tests.csproj -c Release --no-build --verbosity normal
+
+      - name: Restore & build FlowGate.App (WinUI 3 x64)
+        shell: pwsh
+        run: |
+          dotnet restore windows/FlowGate.App/FlowGate.App.csproj -p:Platform=x64 -r win-x64
+          dotnet build windows/FlowGate.App/FlowGate.App.csproj -c Release -p:Platform=x64 -r win-x64 -p:GenerateAppxPackageOnBuild=false -p:AppxPackageSigningEnabled=false --no-restore
