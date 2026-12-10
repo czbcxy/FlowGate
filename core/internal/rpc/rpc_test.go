@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -39,7 +40,14 @@ func TestUnixSocketRPCControlPlaneLifecycle(t *testing.T) {
 		}
 	}()
 
-	sockPath := filepath.Join(t.TempDir(), "flowgated.sock")
+	// Keep the socket dir short under /tmp so AF_UNIX sun_path stays under its limit
+	// (t.TempDir() under TMPDIR exceeds it on macOS).
+	sockDir, err := os.MkdirTemp("/tmp", "fg-rpc-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "flowgated.sock")
 	cfg := config.DefaultConfig()
 	cfg.Engine.Mode = config.ModeLocalGateway
 	cfg.Engine.LocalGateway.ListenAddr = "127.0.0.1:0"
@@ -193,6 +201,50 @@ func TestUnixSocketRPCControlPlaneLifecycle(t *testing.T) {
 	}
 	if _, err := os.Stat(sockPath); !os.IsNotExist(err) {
 		t.Fatalf("expected socket file to be removed on Close, stat err=%v", err)
+	}
+}
+
+// Regression test: Start must reject socket paths longer than AF_UNIX sun_path
+// with a readable Chinese error (aligned with the Swift client), before bind.
+func TestRPCServerRejectsTooLongSocketPath(t *testing.T) {
+	// 10 bytes over the limit: bind would fail with EINVAL without the guard.
+	longDir := filepath.Join("/tmp", "fg-"+strings.Repeat("a", maxUnixSocketPathLen))
+	longPath := filepath.Join(longDir, "s.sock")
+	if len(longPath) <= maxUnixSocketPathLen {
+		t.Fatalf("test setup: path %d bytes, want > %d", len(longPath), maxUnixSocketPathLen)
+	}
+	srv, err := NewServer(nil, longPath, "0660", nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	err = srv.Start()
+	if err == nil {
+		_ = srv.Close()
+		t.Fatal("expected Start to reject over-long socket path")
+	}
+	if !strings.Contains(err.Error(), "路径过长") || !strings.Contains(err.Error(), longPath) {
+		t.Fatalf("expected readable Chinese path-too-long error, got: %v", err)
+	}
+	if _, statErr := os.Stat(longDir); !os.IsNotExist(statErr) {
+		t.Fatalf("guard must reject before creating socket dir, stat err=%v", statErr)
+	}
+
+	// Boundary: a path exactly at the limit must still bind.
+	exactDir := filepath.Join("/tmp", "fg-"+strings.Repeat("b", maxUnixSocketPathLen-len("/tmp/fg-")-len("/s.sock")))
+	exactPath := filepath.Join(exactDir, "s.sock")
+	if len(exactPath) != maxUnixSocketPathLen {
+		t.Fatalf("test setup: path %d bytes, want %d", len(exactPath), maxUnixSocketPathLen)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(exactDir) })
+	srvOK, err := NewServer(nil, exactPath, "0660", nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srvOK.Start(); err != nil {
+		t.Fatalf("Start at exact limit should succeed: %v", err)
+	}
+	if err := srvOK.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"flowgate.local/core/internal/config"
@@ -36,6 +37,11 @@ type Response struct {
 }
 
 const defaultRPCWriteTimeout = 5 * time.Second
+
+// maxUnixSocketPathLen is the usable AF_UNIX sun_path length in bytes (kernel
+// capacity minus the NUL terminator: 103 on macOS, 107 on Linux), matching the
+// Swift FlowGateRPCClient guard. Binding a longer path fails with EINVAL.
+var maxUnixSocketPathLen = len(syscall.RawSockaddrUnix{}.Path) - 1
 
 // Server serves NDJSON RPC commands over a Unix Domain Socket.
 type Server struct {
@@ -96,6 +102,9 @@ func (s *Server) getWriteTimeout() time.Duration {
 
 // Start creates the Unix socket with 0660 permissions and begins accepting authenticated peers.
 func (s *Server) Start() error {
+	if len(s.socketPath) > maxUnixSocketPathLen {
+		return fmt.Errorf("rpc: Unix Socket 路径过长（超过 %d 字节）：%s", maxUnixSocketPathLen, s.socketPath)
+	}
 	if err := os.MkdirAll(filepath.Dir(s.socketPath), 0750); err != nil {
 		return fmt.Errorf("rpc: mkdir socket dir: %w", err)
 	}
