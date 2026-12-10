@@ -46,15 +46,69 @@ FlowGate 在统一核心引擎 `flowgated` 内提供两种可热切换的流量�
 
 ---
 
+## MCP 接入（AI 客户端直接控制）
+
+`flowgate-mcp` 是一个独立的 MCP（Model Context Protocol）Server 二进制，通过 **stdio（JSON-RPC 2.0）** 与 AI 客户端通信，再桥接到 `flowgated` 的 Unix Socket RPC 控制面。纯手写协议实现，**零新增第三方依赖**；复用 socket `0660` + `LOCAL_PEERCRED` 同 UID 鉴权，无需额外认证层。所有写操作仅限配置级，不暴露任意命令执行。
+
+### 构建
+
+```bash
+cd core && go build -o /usr/local/bin/flowgate-mcp ./cmd/flowgate-mcp
+```
+
+### 客户端配置示例
+
+以 Claude Desktop（`claude_desktop_config.json`）为例，其他支持 stdio MCP 的工具（Cline 等）同理：
+
+```json
+{
+  "mcpServers": {
+    "flowgate": {
+      "command": "/usr/local/bin/flowgate-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+可选参数：`-socket <path>`（或环境变量 `FLOWGATE_MCP_SOCKET`）指定非默认 socket，例如 TUN 提权 Helper 模式的 `/var/run/flowgate.sock`。使用前请先启动 **FlowGate.app**（或手动运行 `flowgated`）；守护进程未运行时工具会返回「请先启动 FlowGate.app」的可操作中文错误。
+
+### 可用 Tool 清单
+
+| 类别 | Tool | 说明 |
+| :--- | :--- | :--- |
+| 只读 | `flowgate_get_status` | 引擎状态、当前挡位、流量速率与各项计数 |
+| 只读 | `flowgate_list_policies` | 全部流向策略（按优先级排序）与默认出口 |
+| 只读 | `flowgate_list_tunnels` | 出口通道与通道组（凭据字段自动脱敏） |
+| 只读 | `flowgate_list_subscriptions` | 订阅列表：节点数、流量配额与到期时间 |
+| 只读 | `flowgate_list_connections` | 近期接管连接快照（含命中策略与 Explain） |
+| 只读 | `flowgate_explain` | 模拟一条流量的策略命中逐步解释 |
+| 只读 | `flowgate_diagnose` | 单通道四级体检（DNS→TCP→认证→出口） |
+| 只读 | `flowgate_probe_local_proxies` | 探测本机本地代理端口候选 |
+| 写 | `flowgate_set_enabled` | 接管总开关启停（daemon 保持在线） |
+| 写 | `flowgate_switch_mode` | 轻量挡 `local_gateway` ⇄ TUN 挡 `utun_tun` 切换 |
+| 写 | `flowgate_set_default_target` | 设置默认出口 / 自动优选组 |
+| 写 | `flowgate_upsert_policy` | 新增或修改策略（按 id，可 prepend 置顶） |
+| 写 | `flowgate_delete_policy` | 删除策略 |
+| 写 | `flowgate_import_subscription` | 订阅 URL / 节点文本一键导入 |
+| 写 | `flowgate_refresh_subscription` | 按 ID 刷新远程订阅 |
+| 写 | `flowgate_delete_subscription` | 删除订阅及其节点与优选组 |
+| 写 | `flowgate_speedtest` | 批量触发全部/指定通道并发测速 |
+
+> 危险操作（关停总开关、切出 TUN 挡、删除策略/订阅）均在各工具的 `description` 与 JSON Schema 中注明影响；调用前建议先读 `flowgate_get_status` 确认当前状态。
+
+---
+
 ## 目录结构
 
 ```text
 flowgate/
 ├── .github/workflows/
 │   └── release.yml               # v* Tag 自动测试、打包 ZIP/DMG 与发布 GitHub Release
-├── core/                         # Go 双挡核心引擎 (flowgated) 与 9 个自动化测试包
+├── core/                         # Go 双挡核心引擎 (flowgated)、MCP Server (flowgate-mcp) 与 10 个自动化测试包
 │   ├── cmd/flowgated/            # 守护进程入口
-│   └── internal/                 # config / policy / dialer / subscription / dns / platform / engine / rpc / compliance
+│   ├── cmd/flowgate-mcp/         # MCP stdio Server 入口（桥接 flowgated RPC）
+│   └── internal/                 # config / policy / dialer / subscription / dns / platform / engine / rpc / mcp / compliance
 ├── macos/                        # SwiftPM 原生 macOS 工程 (Swift 6 / macOS 14.0+)
 │   ├── Package.swift
 │   ├── FlowGateCore/             # Unix Socket RPC 客户端、App 扫描器、系统代理恢复、Helper 管理、棱镜图标绘制

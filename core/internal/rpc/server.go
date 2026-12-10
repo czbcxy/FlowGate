@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -314,6 +315,96 @@ func (s *Server) dispatch(req Request) Response {
 		}
 		return Response{ID: req.ID, OK: true, Result: s.engine.Status()}
 
+	case "set_enabled":
+		var p struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return Response{ID: req.ID, OK: false, Error: err.Error()}
+		}
+		var err error
+		if p.Enabled {
+			err = s.engine.Start()
+		} else {
+			err = s.engine.Stop()
+		}
+		if err != nil {
+			return Response{ID: req.ID, OK: false, Error: err.Error()}
+		}
+		return Response{ID: req.ID, OK: true, Result: s.engine.Status()}
+
+	case "set_default_target":
+		var p struct {
+			Target string `json:"target"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil || strings.TrimSpace(p.Target) == "" {
+			return Response{ID: req.ID, OK: false, Error: "missing target"}
+		}
+		cfg := s.engine.Config()
+		cfg.DefaultTarget = strings.TrimSpace(p.Target)
+		if err := s.engine.ReloadConfig(cfg); err != nil {
+			return Response{ID: req.ID, OK: false, Error: err.Error()}
+		}
+		return Response{ID: req.ID, OK: true, Result: s.engine.Status()}
+
+	case "upsert_policy":
+		var p struct {
+			Policy  config.Policy `json:"policy"`
+			Prepend bool          `json:"prepend,omitempty"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return Response{ID: req.ID, OK: false, Error: err.Error()}
+		}
+		if strings.TrimSpace(p.Policy.ID) == "" {
+			return Response{ID: req.ID, OK: false, Error: "missing policy.id"}
+		}
+		cfg := s.engine.Config()
+		replaced := false
+		for i := range cfg.Policies {
+			if cfg.Policies[i].ID == p.Policy.ID {
+				cfg.Policies[i] = p.Policy
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			if p.Prepend {
+				cfg.Policies = append([]config.Policy{p.Policy}, cfg.Policies...)
+			} else {
+				cfg.Policies = append(cfg.Policies, p.Policy)
+			}
+		}
+		if err := s.engine.ReloadConfig(cfg); err != nil {
+			return Response{ID: req.ID, OK: false, Error: err.Error()}
+		}
+		return Response{ID: req.ID, OK: true, Result: cfg}
+
+	case "delete_policy":
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil || strings.TrimSpace(p.ID) == "" {
+			return Response{ID: req.ID, OK: false, Error: "missing policy id"}
+		}
+		cfg := s.engine.Config()
+		next := make([]config.Policy, 0, len(cfg.Policies))
+		found := false
+		for _, pol := range cfg.Policies {
+			if pol.ID == p.ID {
+				found = true
+				continue
+			}
+			next = append(next, pol)
+		}
+		if !found {
+			return Response{ID: req.ID, OK: false, Error: fmt.Sprintf("未找到策略 %q", p.ID)}
+		}
+		cfg.Policies = next
+		if err := s.engine.ReloadConfig(cfg); err != nil {
+			return Response{ID: req.ID, OK: false, Error: err.Error()}
+		}
+		return Response{ID: req.ID, OK: true, Result: cfg}
+
 	case "list_connections":
 		var p struct {
 			IncludeClosed bool `json:"include_closed"`
@@ -536,6 +627,12 @@ func (c *Client) Call(method string, params any, out any) error {
 		return json.Unmarshal(envelope.Result, out)
 	}
 	return nil
+}
+
+// SetDeadline sets the read and write deadline on the underlying socket connection,
+// letting callers bound how long Call may wait for a daemon reply.
+func (c *Client) SetDeadline(t time.Time) error {
+	return c.conn.SetDeadline(t)
 }
 
 // Close closes the underlying Unix socket connection.

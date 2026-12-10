@@ -553,6 +553,134 @@ proxies:
 	}
 }
 
+// Covers the config-level write surface added for the MCP bridge: the set_enabled
+// master switch (engine stop/start without daemon shutdown), set_default_target,
+// and upsert_policy / delete_policy.
+func TestRPCSetEnabledDefaultTargetAndPolicyManagement(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "fg-ctl-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "fg.sock")
+
+	cfg := config.DefaultConfig()
+	cfg.Engine.LocalGateway.ListenAddr = "127.0.0.1:0"
+	cfg.Engine.RPC.SocketPath = sockPath
+	cfg.Tunnels = []config.Tunnel{
+		{ID: "t-alt", Name: "备用", Type: config.TunnelTypeSOCKS5, Address: "127.0.0.1:11080"},
+	}
+	cfg.ApplyDefaults()
+
+	eng, err := engine.New(cfg)
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	if err := eng.Start(); err != nil {
+		t.Fatalf("engine.Start: %v", err)
+	}
+	defer eng.Close()
+
+	srv, err := NewServer(eng, sockPath, "0660", nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Close()
+
+	client, err := Dial(sockPath)
+	if err != nil {
+		t.Fatalf("rpc.Dial: %v", err)
+	}
+	defer client.Close()
+
+	// 1. set_enabled=false stops the gear but keeps the daemon + RPC alive.
+	var stOff engine.StatusSnapshot
+	if err := client.Call("set_enabled", map[string]bool{"enabled": false}, &stOff); err != nil {
+		t.Fatalf("Call(set_enabled false): %v", err)
+	}
+	if stOff.Running || stOff.GatewayAddr != "" {
+		t.Fatalf("expected engine stopped with gateway released, got %+v", stOff)
+	}
+	// RPC control plane must still answer after the gear is down.
+	if err := client.Call("status", nil, &stOff); err != nil {
+		t.Fatalf("Call(status) after stop: %v", err)
+	}
+
+	// 2. set_enabled=true re-engages the gear.
+	var stOn engine.StatusSnapshot
+	if err := client.Call("set_enabled", map[string]bool{"enabled": true}, &stOn); err != nil {
+		t.Fatalf("Call(set_enabled true): %v", err)
+	}
+	if !stOn.Running || stOn.GatewayAddr == "" {
+		t.Fatalf("expected engine running with gateway bound, got %+v", stOn)
+	}
+
+	// 3. set_default_target accepts a real tunnel id and rejects unknown ones.
+	var stT engine.StatusSnapshot
+	if err := client.Call("set_default_target", map[string]string{"target": "t-alt"}, &stT); err != nil {
+		t.Fatalf("Call(set_default_target t-alt): %v", err)
+	}
+	if got := eng.Config().DefaultTarget; got != "t-alt" {
+		t.Fatalf("expected default_target=t-alt, got %q", got)
+	}
+	if err := client.Call("set_default_target", map[string]string{"target": "no-such"}, nil); err == nil {
+		t.Fatal("expected set_default_target to reject unknown target")
+	}
+	if err := client.Call("set_default_target", map[string]string{"target": config.TargetDirect}, nil); err != nil {
+		t.Fatalf("Call(set_default_target DIRECT): %v", err)
+	}
+
+	// 4. upsert_policy inserts, then replaces by id; delete_policy removes it.
+	var afterUpsert config.Config
+	if err := client.Call("upsert_policy", map[string]any{
+		"policy": map[string]any{
+			"id":      "p-1",
+			"name":    "拦截广告域",
+			"enabled": true,
+			"match":   map[string]any{"domain_suffixes": []string{"ads.example.com"}},
+			"target":  config.TargetReject,
+		},
+		"prepend": true,
+	}, &afterUpsert); err != nil {
+		t.Fatalf("Call(upsert_policy insert): %v", err)
+	}
+	if len(afterUpsert.Policies) != 1 || afterUpsert.Policies[0].ID != "p-1" {
+		t.Fatalf("expected p-1 inserted, got %+v", afterUpsert.Policies)
+	}
+	if err := client.Call("upsert_policy", map[string]any{
+		"policy": map[string]any{
+			"id":      "p-1",
+			"name":    "拦截广告域v2",
+			"enabled": false,
+			"target":  config.TargetDirect,
+		},
+	}, &afterUpsert); err != nil {
+		t.Fatalf("Call(upsert_policy replace): %v", err)
+	}
+	if len(afterUpsert.Policies) != 1 || afterUpsert.Policies[0].Name != "拦截广告域v2" || afterUpsert.Policies[0].Enabled {
+		t.Fatalf("expected p-1 replaced in place, got %+v", afterUpsert.Policies[0])
+	}
+	if err := client.Call("upsert_policy", map[string]any{
+		"policy": map[string]any{"id": "p-bad", "target": "ghost"},
+	}, nil); err == nil {
+		t.Fatal("expected upsert_policy to reject unknown target")
+	}
+
+	var afterDelete config.Config
+	if err := client.Call("delete_policy", map[string]string{"id": "p-1"}, &afterDelete); err != nil {
+		t.Fatalf("Call(delete_policy): %v", err)
+	}
+	if len(afterDelete.Policies) != 0 {
+		t.Fatalf("expected empty policies after delete, got %+v", afterDelete.Policies)
+	}
+	if err := client.Call("delete_policy", map[string]string{"id": "p-1"}, nil); err == nil || !strings.Contains(err.Error(), "未找到策略") {
+		t.Fatalf("expected Chinese not-found error, got %v", err)
+	}
+}
+
 func TestRPCCapsOnProbePortsAndDiagnoseIDs(t *testing.T) {
 	sockDir, err := os.MkdirTemp("/tmp", "fg-caps-*")
 	if err != nil {
