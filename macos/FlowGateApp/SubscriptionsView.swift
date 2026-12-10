@@ -237,33 +237,14 @@ struct SubscriptionsView: View {
     /// The tunnel currently carrying this service's traffic: the pinned
     /// default node, or the fastest healthy reported member of its group.
     private func currentNode(for sub: SubscriptionConfig) -> (tunnel: TunnelConfig?, report: DiagnosticReport?) {
-        let ts = viewModel.tunnels(forSubscriptionID: sub.id)
-        if let t = ts.first(where: { $0.id == viewModel.config.defaultTarget }) {
-            return (t, viewModel.diagnosticReports[t.id])
-        }
-        guard sub.groupID == viewModel.config.defaultTarget else { return (nil, nil) }
-        let best = ts
-            .compactMap { t -> (TunnelConfig, DiagnosticReport)? in
-                guard let r = viewModel.diagnosticReports[t.id], r.healthy else { return nil }
-                return (t, r)
-            }
-            .sorted { $0.1.totalLatencyMS < $1.1.totalLatencyMS }
-            .first
-        return (best?.0, best?.1)
+        viewModel.currentTunnel(forSubscriptionID: sub.id)
     }
 
     /// Up to 5 fastest probed lines for the 「换一个」 menu.
     private func topNodeChoices(for sub: SubscriptionConfig, limit: Int = 5) -> [StatusCardView.NodeChoice] {
-        Array(viewModel.tunnels(forSubscriptionID: sub.id)
-            .compactMap { t -> StatusCardView.NodeChoice? in
-                guard let r = viewModel.diagnosticReports[t.id] else { return nil }
-                return StatusCardView.NodeChoice(id: t.id, name: t.name, latencyMS: r.totalLatencyMS, healthy: r.healthy)
-            }
-            .sorted { a, b in
-                if a.healthy != b.healthy { return a.healthy }
-                return a.latencyMS < b.latencyMS
-            }
-            .prefix(limit))
+        viewModel.topNodeChoices(forSubscriptionID: sub.id, limit: limit).map {
+            StatusCardView.NodeChoice(id: $0.id, name: $0.name, latencyMS: $0.latencyMS, healthy: $0.healthy)
+        }
     }
 
     // MARK: - Advanced (collapsed): full cards, node tables, strategies, tools
@@ -523,7 +504,7 @@ struct SubscriptionsView: View {
 
 // MARK: - Simplified Status Card
 
-private struct StatusCardView: View {
+struct StatusCardView: View {
     struct NodeChoice: Identifiable {
         let id: String
         let name: String

@@ -12,6 +12,20 @@ struct SimpleModeView: View {
     @State private var lastAutoImportCandidate: String = ""
     @State private var isCheckingHealth: Bool = false
     @State private var showProModeConfirm: Bool = false
+    @State private var extraAppTokens: Set<String> = []
+    @State private var showAllServices: Bool = false
+
+    /// Other (non-active) services shown as mini status cards — 多订阅场景
+    /// 「用这个」切换，最多露 2 张，超出收叠。
+    private var otherSubscriptions: [SubscriptionConfig] {
+        let subs = viewModel.config.subscriptions ?? []
+        let rest = subs.filter { $0.id != viewModel.activeSubscriptionID }
+        return showAllServices ? rest : Array(rest.prefix(2))
+    }
+
+    private var hiddenServiceCount: Int {
+        max(0, (viewModel.config.subscriptions ?? []).count - 1 - otherSubscriptions.count)
+    }
 
     private static let expireFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -31,6 +45,9 @@ struct SimpleModeView: View {
                     headerRow
                     statusCard
                     pasteCard
+                    if !otherSubscriptions.isEmpty {
+                        otherServicesSection
+                    }
                     appRoutingSection
                     fixItRow
                     footerRow
@@ -258,7 +275,85 @@ struct SimpleModeView: View {
         }
     }
 
+    // MARK: - 其他服务（多订阅）
+
+    private var otherServicesSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(otherSubscriptions) { sub in
+                let current = viewModel.currentTunnel(forSubscriptionID: sub.id)
+                StatusCardView(
+                    sub: sub,
+                    isActive: false,
+                    isConnected: viewModel.isEngineConnected && viewModel.status.running,
+                    isProbing: viewModel.autoProbingSubscriptionIDs.contains(sub.id),
+                    isRefreshing: viewModel.refreshingSubscriptionIDs.contains(sub.id),
+                    currentNodeName: current.tunnel?.name,
+                    currentReport: current.report,
+                    topNodes: viewModel.topNodeChoices(forSubscriptionID: sub.id).map {
+                        StatusCardView.NodeChoice(id: $0.id, name: $0.name, latencyMS: $0.latencyMS, healthy: $0.healthy)
+                    },
+                    hasRemoteURL: sub.url?.isEmpty == false,
+                    onPickNode: { tid, name in
+                        Task { await viewModel.setDefaultTarget(tid, label: name) }
+                    },
+                    onAutoPick: {
+                        Task { await viewModel.probeAndSelectFastestNode(subscriptionID: sub.id) }
+                    },
+                    onUseThis: {
+                        Task {
+                            if let gid = sub.groupID {
+                                await viewModel.setDefaultTarget(gid, label: sub.name)
+                            }
+                            await viewModel.probeAndSelectFastestNode(subscriptionID: sub.id)
+                        }
+                    },
+                    onRefresh: {
+                        Task { await viewModel.refreshSubscription(id: sub.id) }
+                    },
+                    onOpenAdvanced: {
+                        viewModel.proModeEnabled = true
+                        viewModel.selectedSection = .subscriptions
+                    },
+                    onDelete: {
+                        Task { await viewModel.deleteSubscription(id: sub.id) }
+                    }
+                )
+            }
+            if hiddenServiceCount > 0 || showAllServices {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { showAllServices.toggle() }
+                } label: {
+                    Label(
+                        showAllServices ? "收起" : "还有 \(hiddenServiceCount) 个服务",
+                        systemImage: showAllServices ? "chevron.up" : "chevron.down"
+                    )
+                }
+                .buttonStyle(.borderless)
+                .font(.caption.weight(.medium))
+            }
+        }
+    }
+
     // MARK: - 什么 App 走哪条线
+
+    /// Running apps + apps with explicit routes + apps added via 「+ 添加 App」.
+    private var routingRows: [InstalledAppInfo] {
+        var rows = viewModel.simpleRoutingApps
+        var known = Set(rows.map(\.policyMatchToken))
+        for token in extraAppTokens.sorted() where !known.contains(token) {
+            if let app = viewModel.installedApps.first(where: { $0.policyMatchToken == token }) {
+                rows.append(app)
+                known.insert(token)
+            }
+        }
+        return rows
+    }
+
+    /// Installed apps not yet listed, for the 「+ 添加 App」 picker.
+    private var addableApps: [InstalledAppInfo] {
+        let listed = Set(routingRows.map(\.policyMatchToken))
+        return viewModel.installedApps.filter { !listed.contains($0.policyMatchToken) }
+    }
 
     private var appRoutingSection: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -266,6 +361,23 @@ struct SimpleModeView: View {
                 Text("什么 App 走哪条线")
                     .font(.callout.weight(.semibold))
                 Spacer()
+                Menu {
+                    ForEach(addableApps) { app in
+                        Button {
+                            extraAppTokens.insert(app.policyMatchToken)
+                        } label: {
+                            Text(app.name)
+                        }
+                    }
+                    if addableApps.isEmpty {
+                        Text("没有更多可添加的 App")
+                    }
+                } label: {
+                    Label("添加 App", systemImage: "plus")
+                        .font(.caption.weight(.medium))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
                 Button {
                     Task { await viewModel.refreshInstalledApps() }
                 } label: {
@@ -275,12 +387,12 @@ struct SimpleModeView: View {
                 .help("刷新正在运行的 App 列表")
             }
 
-            if viewModel.simpleRoutingApps.isEmpty {
+            if routingRows.isEmpty {
                 Text("还没看到正在运行的 App。打开几个 App 后点右上角刷新。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(viewModel.simpleRoutingApps) { app in
+                ForEach(routingRows) { app in
                     appRouteRow(app)
                 }
             }

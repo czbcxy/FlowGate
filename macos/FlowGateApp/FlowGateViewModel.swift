@@ -1181,6 +1181,46 @@ public final class FlowGateViewModel: ObservableObject {
         return (config.subscriptions ?? []).first(where: { $0.id == id })
     }
 
+    /// The tunnel currently carrying a service's traffic: the pinned default
+    /// node, or the fastest healthy reported member of its auto-pick group.
+    public func currentTunnel(forSubscriptionID subID: String) -> (tunnel: TunnelConfig?, report: DiagnosticReport?) {
+        let ts = tunnels(forSubscriptionID: subID)
+        if let t = ts.first(where: { $0.id == config.defaultTarget }) {
+            return (t, diagnosticReports[t.id])
+        }
+        guard let sub = (config.subscriptions ?? []).first(where: { $0.id == subID }),
+              sub.groupID == config.defaultTarget else { return (nil, nil) }
+        let best = ts
+            .compactMap { t -> (TunnelConfig, DiagnosticReport)? in
+                guard let r = diagnosticReports[t.id], r.healthy else { return nil }
+                return (t, r)
+            }
+            .sorted { $0.1.totalLatencyMS < $1.1.totalLatencyMS }
+            .first
+        return (best?.0, best?.1)
+    }
+
+    /// Up to `limit` fastest probed lines of a service, for 「换一个」 menus.
+    public struct SimpleNodeChoice: Identifiable, Sendable {
+        public let id: String
+        public let name: String
+        public let latencyMS: Int64
+        public let healthy: Bool
+    }
+
+    public func topNodeChoices(forSubscriptionID subID: String, limit: Int = 5) -> [SimpleNodeChoice] {
+        Array(tunnels(forSubscriptionID: subID)
+            .compactMap { t -> SimpleNodeChoice? in
+                guard let r = diagnosticReports[t.id] else { return nil }
+                return SimpleNodeChoice(id: t.id, name: t.name, latencyMS: r.totalLatencyMS, healthy: r.healthy)
+            }
+            .sorted { a, b in
+                if a.healthy != b.healthy { return a.healthy }
+                return a.latencyMS < b.latencyMS
+            }
+            .prefix(limit))
+    }
+
     /// Running apps plus any app that already has an explicit simple-mode route
     /// (so a choice stays visible even after the app quits).
     public var simpleRoutingApps: [InstalledAppInfo] {
