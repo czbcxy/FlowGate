@@ -194,7 +194,7 @@ public final class FlowGateViewModel: ObservableObject {
                         socketPath: userSocketPath,
                         listenAddr: config.engine.localGateway.listenAddr
                     )
-                    showBanner(.warning, "TUN 提权 Helper 未运行，已自动回退至「本地混合网关 (免密码)」模式。")
+                    showBanner(.warning, "「全局接管」需要一次管理员授权，已先用普通模式连上。")
                 }
             } else {
                 config.engine.rpc.socketPath = userSocketPath
@@ -219,7 +219,7 @@ public final class FlowGateViewModel: ObservableObject {
         } catch {
             isEngineConnected = false
             status = .offline
-            showBanner(.error, "连接核心引擎失败：\(error.localizedDescription)")
+            showBanner(.error, "没连上：\(error.localizedDescription)。点「重新连接」再试一次。")
         }
     }
 
@@ -234,7 +234,7 @@ public final class FlowGateViewModel: ObservableObject {
         isEngineConnected = false
         status = .offline
         connections = []
-        showBanner(.info, "已停止本地引擎并恢复系统代理。")
+        showBanner(.info, "已断开连接，系统代理也恢复了。")
     }
 
     public func shutdownForApplicationExit() {
@@ -300,7 +300,7 @@ public final class FlowGateViewModel: ObservableObject {
             let hStatus = await helperManager.checkStatus()
             helperStatus = hStatus
             guard hStatus == .installedRunning else {
-                showBanner(.warning, "启用 TUN 全局接管前请先在「设置 → TUN 提权 Helper」中完成一次性授权安装。")
+                showBanner(.warning, "开「全局接管」需要先在设置里做一次管理员授权。")
                 selectedSection = .settings
                 return
             }
@@ -320,9 +320,9 @@ public final class FlowGateViewModel: ObservableObject {
                 try? configStore.save(updated)
                 isEngineConnected = true
                 startTrafficStream()
-                showBanner(.success, "已切换至「TUN 全局接管 (TCP+UDP)」挡位。")
+                showBanner(.success, "已切换到「全局接管」，所有 App 的流量都会走。")
             } catch {
-                showBanner(.error, "切换 TUN 挡位失败：\(error.localizedDescription)")
+                showBanner(.error, "切换全局接管失败：\(error.localizedDescription)")
             }
         } else {
             stopTrafficStream()
@@ -341,9 +341,9 @@ public final class FlowGateViewModel: ObservableObject {
                 config = updated
                 isEngineConnected = true
                 startTrafficStream()
-                showBanner(.success, "已切换至「本地混合网关 (免密码)」挡位。")
+                showBanner(.success, "已切换到「普通模式」。")
             } catch {
-                showBanner(.error, "切换本地混合网关失败：\(error.localizedDescription)")
+                showBanner(.error, "切换普通模式失败：\(error.localizedDescription)")
             }
         }
     }
@@ -352,7 +352,7 @@ public final class FlowGateViewModel: ObservableObject {
         if enabled {
             let listenAddr = status.gatewayAddr ?? config.engine.localGateway.listenAddr
             guard let (host, port) = SystemProxyManager.parseHostPort(listenAddr) else {
-                showBanner(.error, "本地网关监听地址格式无效：\(listenAddr)")
+                showBanner(.error, "本地监听地址格式不对：\(listenAddr)")
                 systemProxyEnabled = false
                 return
             }
@@ -361,7 +361,7 @@ public final class FlowGateViewModel: ObservableObject {
             do {
                 try proxyManager.enableLocalGatewayProxy(host: host, port: port)
                 systemProxyEnabled = true
-                showBanner(.success, "已将系统 HTTP/HTTPS/SOCKS 代理指向 \(host):\(port)（退出时自动恢复）。")
+                showBanner(.success, "已让系统流量走 FlowGate（\(host):\(port)），退出时自动恢复。")
             } catch {
                 systemProxyEnabled = false
                 showBanner(.error, error.localizedDescription)
@@ -370,7 +370,7 @@ public final class FlowGateViewModel: ObservableObject {
             do {
                 try proxyManager.restoreOriginalProxies()
                 systemProxyEnabled = false
-                showBanner(.info, "已恢复原有 macOS 系统代理设置。")
+                showBanner(.info, "已恢复原来的系统代理设置。")
             } catch {
                 showBanner(.error, "恢复系统代理时出错：\(error.localizedDescription)")
             }
@@ -430,7 +430,7 @@ public final class FlowGateViewModel: ObservableObject {
             systemProxyEnabled = false
             isEngineConnected = false
             status = .offline
-            showBanner(.success, "已执行紧急网络恢复：代理接管已解除、残留路由与进程已清理、DNS 缓存已刷新。")
+            showBanner(.success, "已执行紧急网络恢复：代理接管解除、残留路由与进程已清理、DNS 缓存已刷新。")
         } catch {
             showBanner(.error, error.localizedDescription)
         }
@@ -472,7 +472,7 @@ public final class FlowGateViewModel: ObservableObject {
 
     public func applyTemplate(id: String, options: TemplateOptions) async {
         guard isEngineConnected else {
-            showBanner(.warning, "核心引擎未连接，请先启动引擎。")
+            showBanner(.warning, "还没连上，先点页面上的「连接」。")
             return
         }
         do {
@@ -640,7 +640,7 @@ public final class FlowGateViewModel: ObservableObject {
             return nil
         }
         guard isEngineConnected else {
-            showBanner(.warning, "核心引擎未连接，请先启动引擎。")
+            showBanner(.warning, "还没连上，先点页面上的「连接」。")
             return nil
         }
 
@@ -815,7 +815,7 @@ public final class FlowGateViewModel: ObservableObject {
     public func refreshSubscription(id: String, quiet: Bool = false) async {
         guard isEngineConnected else {
             if !quiet {
-                showBanner(.warning, "核心引擎未连接，暂时无法更新。")
+                showBanner(.warning, "还没连上，暂时更新不了。")
             }
             return
         }
@@ -839,7 +839,7 @@ public final class FlowGateViewModel: ObservableObject {
 
     public func deleteSubscription(id: String) async {
         guard isEngineConnected else {
-            showBanner(.warning, "核心引擎未连接，暂时无法删除。")
+            showBanner(.warning, "还没连上，暂时删不掉。")
             return
         }
         do {
@@ -847,7 +847,7 @@ public final class FlowGateViewModel: ObservableObject {
             config = nextCfg
             try? configStore.save(nextCfg)
             status = try await rpcClient.status()
-            showBanner(.info, "已删除该服务及其线路。")
+            showBanner(.info, "已删除这个服务和它带来的线路。")
         } catch {
             showBanner(.error, "删除失败：\(error.localizedDescription)。请稍后重试。")
         }
@@ -855,7 +855,7 @@ public final class FlowGateViewModel: ObservableObject {
 
     public func probeLocalProxies() async {
         guard isEngineConnected else {
-            showBanner(.warning, "核心引擎未连接，无法探测本地代理端口。")
+            showBanner(.warning, "还没连上，扫不了本机代理端口。")
             return
         }
         isProbingLocalProxies = true
@@ -866,12 +866,12 @@ public final class FlowGateViewModel: ObservableObject {
             detectedLocalProxies = found
             hasProbedLocalProxies = true
             if found.isEmpty {
-                showBanner(.info, "未在常见本地端口（7890/7897/1080/10808 等）探测到运行中的其他本地代理。")
+                showBanner(.info, "没在本机常见端口上找到其他运行中的代理。")
             } else {
-                showBanner(.success, "探测到 \(found.count) 个可用本地代理端口，可一键接入 FlowGate。")
+                showBanner(.success, "找到 \(found.count) 个本机代理端口，可以一键接入。")
             }
         } catch {
-            showBanner(.error, "探测本地代理端口失败：\(error.localizedDescription)")
+            showBanner(.error, "扫描本机代理端口失败：\(error.localizedDescription)")
         }
     }
 
@@ -926,7 +926,7 @@ public final class FlowGateViewModel: ObservableObject {
         guard !ids.isEmpty else { return }
         guard isEngineConnected else {
             if !quiet {
-                showBanner(.warning, "核心引擎未运行，暂时无法测速。")
+                showBanner(.warning, "还没连上，暂时测不了速。")
             }
             return
         }
@@ -960,7 +960,7 @@ public final class FlowGateViewModel: ObservableObject {
 
     public func diagnoseTunnel(id: String, probeTarget: String = "1.1.1.1:443") async {
         guard isEngineConnected else {
-            showBanner(.warning, "核心引擎未运行，无法执行通道体检。")
+            showBanner(.warning, "还没连上，暂时做不了检查。")
             return
         }
         diagnosingTunnelIDs.insert(id)
@@ -970,7 +970,7 @@ public final class FlowGateViewModel: ObservableObject {
             let report = try await rpcClient.diagnoseTunnel(tunnelID: id, probeTarget: probeTarget, timeoutMS: 8000)
             diagnosticReports[id] = report
         } catch {
-            showBanner(.error, "通道体检失败：\(error.localizedDescription)")
+            showBanner(.error, "检查这条线失败：\(error.localizedDescription)")
         }
     }
 
@@ -990,7 +990,7 @@ public final class FlowGateViewModel: ObservableObject {
 
     public func runExplain(_ flow: FlowMetadata) async {
         guard isEngineConnected else {
-            showBanner(.warning, "核心引擎未运行，无法评估策略轨迹。")
+            showBanner(.warning, "还没连上，暂时评估不了。")
             return
         }
         isExplaining = true
@@ -998,7 +998,7 @@ public final class FlowGateViewModel: ObservableObject {
         do {
             explainResult = try await rpcClient.explain(flow)
         } catch {
-            showBanner(.error, "策略沙盒评估失败：\(error.localizedDescription)")
+            showBanner(.error, "评估失败：\(error.localizedDescription)")
         }
     }
 
