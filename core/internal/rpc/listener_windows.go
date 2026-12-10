@@ -10,7 +10,6 @@ package rpc
 import (
 	"fmt"
 	"net"
-	"os"
 	"strings"
 	"time"
 
@@ -46,17 +45,18 @@ func dialEndpoint(addr string, timeout time.Duration) (net.Conn, error) {
 }
 
 // pipeSecurityDescriptor returns an SDDL DACL granting generic-all access to
-// the pipe owner (OW) and LocalSystem (SY), plus any extra user SIDs listed in
-// FLOWGATE_RPC_ALLOWED_SID (comma- or semicolon-separated). The env allowlist
-// is the counterpart of FLOWGATE_RPC_ALLOWED_UID and will be used by the
-// Windows service mode (M4) to authorize the desktop user.
+// the pipe owner (OW) and LocalSystem (SY), plus any strictly validated user
+// SIDs configured via SetAllowedPeerSIDs (-allowed-sid) or
+// FLOWGATE_RPC_ALLOWED_SID (comma- or semicolon-separated). Invalid, wildcard,
+// or broad well-known SIDs (e.g. Everyone / WD) are excluded.
 func pipeSecurityDescriptor() string {
 	var b strings.Builder
 	b.WriteString("D:P(A;;GA;;;OW)(A;;GA;;;SY)")
-	for _, sid := range strings.FieldsFunc(os.Getenv("FLOWGATE_RPC_ALLOWED_SID"), isSIDSeparator) {
-		if sid = strings.TrimSpace(sid); sid != "" {
-			fmt.Fprintf(&b, "(A;;GA;;;%s)", sid)
+	for _, sid := range effectiveAllowedPeerSIDs() {
+		if strings.EqualFold(sid, localSystemSID) {
+			continue
 		}
+		fmt.Fprintf(&b, "(A;;GA;;;%s)", sid)
 	}
 	return b.String()
 }

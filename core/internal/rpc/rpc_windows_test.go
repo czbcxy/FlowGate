@@ -45,7 +45,9 @@ func TestWindowsNamedPipeRejectsInvalidPath(t *testing.T) {
 }
 
 func TestWindowsPipeSecurityDescriptorAndAllowlist(t *testing.T) {
-	t.Setenv("FLOWGATE_RPC_ALLOWED_SID", "S-1-5-21-100-200-300-1001; S-1-5-21-100-200-300-1002,")
+	t.Cleanup(func() { _ = SetAllowedPeerSIDs(nil) })
+
+	t.Setenv("FLOWGATE_RPC_ALLOWED_SID", "S-1-5-21-100-200-300-1001; S-1-5-21-100-200-300-1002,WD;S-1-1-0;S-1-5-21-1)(A;;GA;;;WD")
 	sddl := pipeSecurityDescriptor()
 	if !strings.HasPrefix(sddl, "D:P(A;;GA;;;OW)(A;;GA;;;SY)") {
 		t.Fatalf("unexpected base SDDL: %q", sddl)
@@ -54,11 +56,33 @@ func TestWindowsPipeSecurityDescriptorAndAllowlist(t *testing.T) {
 		!strings.Contains(sddl, "(A;;GA;;;S-1-5-21-100-200-300-1002)") {
 		t.Fatalf("missing allowlisted SIDs in SDDL: %q", sddl)
 	}
+	if strings.Contains(sddl, "WD") || strings.Contains(sddl, "S-1-1-0") {
+		t.Fatalf("malformed or broad SID leaked into SDDL: %q", sddl)
+	}
 	if !allowedPeerSID("s-1-5-21-100-200-300-1001") {
 		t.Fatal("expected case-insensitive match for allowlisted SID")
 	}
 	if allowedPeerSID("S-1-5-21-999-999-999-1001") {
 		t.Fatal("unexpected match for non-allowlisted SID")
+	}
+
+	// In-process SetAllowedPeerSIDs (used by -service -allowed-sid) must validate strictly.
+	t.Setenv("FLOWGATE_RPC_ALLOWED_SID", "")
+	if err := SetAllowedPeerSIDs([]string{"S-1-5-21-555-666-777-1001"}); err != nil {
+		t.Fatalf("SetAllowedPeerSIDs valid SID failed: %v", err)
+	}
+	gotSDDL := pipeSecurityDescriptor()
+	wantSDDL := "D:P(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;S-1-5-21-555-666-777-1001)"
+	if gotSDDL != wantSDDL {
+		t.Fatalf("pipeSecurityDescriptor() = %q, want %q", gotSDDL, wantSDDL)
+	}
+	if !allowedPeerSID("S-1-5-21-555-666-777-1001") {
+		t.Fatal("expected in-process allowed SID to be authorized")
+	}
+	for _, bad := range []string{"", "*", "WD", "S-1-1-0", "S-1-5-11", "S-1-5-21-1)(A;;GA;;;WD"} {
+		if err := SetAllowedPeerSIDs([]string{bad}); err == nil {
+			t.Errorf("SetAllowedPeerSIDs(%q) expected error, got nil", bad)
+		}
 	}
 }
 
