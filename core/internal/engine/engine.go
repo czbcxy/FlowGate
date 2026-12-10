@@ -288,6 +288,28 @@ func (e *Engine) SwitchMode(mode string) error {
 	return nil
 }
 
+// Stop halts the active traffic gear (local gateway listener or utun stack) while
+// keeping the daemon, RPC control plane, and configuration alive. Start re-engages
+// the configured gear. It powers the RPC "set_enabled" master switch.
+func (e *Engine) Stop() error {
+	e.gearMu.Lock()
+	defer e.gearMu.Unlock()
+
+	e.mu.RLock()
+	if !e.running {
+		e.mu.RUnlock()
+		return nil
+	}
+	e.mu.RUnlock()
+
+	e.mu.Lock()
+	e.running = false
+	e.mu.Unlock()
+
+	e.stopActiveGear()
+	return nil
+}
+
 // ReloadConfig validates and atomically reloads policies, tunnels, groups, and DNS settings.
 func (e *Engine) ReloadConfig(newCfg *config.Config) error {
 	if newCfg == nil {
