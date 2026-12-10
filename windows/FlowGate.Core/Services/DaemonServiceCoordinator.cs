@@ -338,7 +338,7 @@ public sealed class WindowsServiceControlBackend : IServiceControlBackend
         if (scm == IntPtr.Zero)
         {
             var err = Marshal.GetLastWin32Error();
-            return Task.FromResult(err == ErrorAccessDenied
+            return Task.FromResult<(ServiceBackendStatus, string?)>(err == ErrorAccessDenied
                 ? (ServiceBackendStatus.AccessDenied, "无权访问 Windows 服务控制管理器（SCM）。")
                 : (ServiceBackendStatus.Error, $"OpenSCManagerW 失败（错误码 {err}）。"));
         }
@@ -351,13 +351,13 @@ public sealed class WindowsServiceControlBackend : IServiceControlBackend
                 var err = Marshal.GetLastWin32Error();
                 if (err == ErrorServiceDoesNotExist)
                 {
-                    return Task.FromResult((ServiceBackendStatus.NotInstalled, (string?)null));
+                    return Task.FromResult<(ServiceBackendStatus, string?)>((ServiceBackendStatus.NotInstalled, null));
                 }
                 if (err == ErrorAccessDenied)
                 {
-                    return Task.FromResult((ServiceBackendStatus.AccessDenied, $"无权查询 {serviceName} 服务状态。"));
+                    return Task.FromResult<(ServiceBackendStatus, string?)>((ServiceBackendStatus.AccessDenied, $"无权查询 {serviceName} 服务状态。"));
                 }
-                return Task.FromResult((ServiceBackendStatus.Error, $"OpenServiceW 失败（错误码 {err}）。"));
+                return Task.FromResult<(ServiceBackendStatus, string?)>((ServiceBackendStatus.Error, $"OpenServiceW 失败（错误码 {err}）。"));
             }
 
             try
@@ -365,7 +365,7 @@ public sealed class WindowsServiceControlBackend : IServiceControlBackend
                 if (!QueryServiceStatus(svc, out var status))
                 {
                     var err = Marshal.GetLastWin32Error();
-                    return Task.FromResult((ServiceBackendStatus.Error, $"QueryServiceStatus 失败（错误码 {err}）。"));
+                    return Task.FromResult<(ServiceBackendStatus, string?)>((ServiceBackendStatus.Error, $"QueryServiceStatus 失败（错误码 {err}）。"));
                 }
 
                 var mapped = status.dwCurrentState switch
@@ -376,7 +376,7 @@ public sealed class WindowsServiceControlBackend : IServiceControlBackend
                     ServiceStopped => ServiceBackendStatus.Stopped,
                     _ => ServiceBackendStatus.Stopped,
                 };
-                return Task.FromResult((mapped, (string?)null));
+                return Task.FromResult<(ServiceBackendStatus, string?)>((mapped, null));
             }
             finally
             {

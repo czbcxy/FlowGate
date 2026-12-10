@@ -8,4 +8,8 @@
     <AssemblyName>FlowGate.Core</AssemblyName>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
   </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="FlowGate.Tests" />
+  </ItemGroup>
 </Project>
