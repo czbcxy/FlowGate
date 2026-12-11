@@ -79,7 +79,7 @@ func TestWindowsAllowedSIDEnvLogsInvalidEntriesAndKeepsValid(t *testing.T) {
 		"WD",
 		"S-1-1-0",
 		"S-1-5-11",
-		"S-1-5-21-1)(A;;GA;;;WD",
+		"S-1-5-21-1)(A)",
 	}
 	t.Setenv("FLOWGATE_RPC_ALLOWED_SID", strings.Join([]string{
 		valid1,
@@ -88,6 +88,7 @@ func TestWindowsAllowedSIDEnvLogsInvalidEntriesAndKeepsValid(t *testing.T) {
 		badEntries[2],
 		badEntries[3],
 		badEntries[4],
+		"S-1-5-21-9)(A;;GA;;;WD",
 		valid2,
 		"   ",
 	}, "; "))
@@ -101,12 +102,15 @@ func TestWindowsAllowedSIDEnvLogsInvalidEntriesAndKeepsValid(t *testing.T) {
 			t.Fatalf("invalid SID %q leaked into SDDL: %q", bad, sddl)
 		}
 	}
+	if strings.Contains(sddl, "S-1-5-21-9") {
+		t.Fatalf("injected SDDL fragment leaked into SDDL: %q", sddl)
+	}
 	if !allowedPeerSID(valid1) || !allowedPeerSID(valid2) {
 		t.Fatalf("expected valid SIDs to remain authorized despite mixed invalid entries")
 	}
 
 	logged := logBuf.String()
-	for _, bad := range badEntries {
+	for _, bad := range append(append([]string(nil), badEntries...), "S-1-5-21-9)(A") {
 		if !strings.Contains(logged, bad) {
 			t.Errorf("expected log.Printf warning naming invalid FLOWGATE_RPC_ALLOWED_SID entry %q, got log:\n%s", bad, logged)
 		}
@@ -257,7 +261,7 @@ func TestWindowsNamedPipeImpersonatePeerAuthAfterRead(t *testing.T) {
 		t.Fatalf("currentUserSID failed: sid=%q err=%v", mySID, err)
 	}
 
-	runCase := func(t *testing.T, name string, dialAndWrite func(pipePath string) (io.Closer, error)) {
+	runCase := func(t *testing.T, name string, expectDirectImpersonation bool, dialAndWrite func(pipePath string) (io.Closer, error)) {
 		t.Run(name, func(t *testing.T) {
 			pipePath := uniqueTestPipePath("impersonate-" + name)
 			srv, err := NewServer(nil, pipePath, "0660", nil)
@@ -273,10 +277,13 @@ func TestWindowsNamedPipeImpersonatePeerAuthAfterRead(t *testing.T) {
 			type result struct {
 				preCred  PeerCred
 				postCred PeerCred
+				directID string
 				err      error
 			}
+			acceptReady := make(chan struct{})
 			resCh := make(chan result, 1)
 			go func() {
+				close(acceptReady)
 				conn, aerr := ln.Accept()
 				if aerr != nil {
 					resCh <- result{err: aerr}
@@ -293,13 +300,28 @@ func TestWindowsNamedPipeImpersonatePeerAuthAfterRead(t *testing.T) {
 					resCh <- result{err: fmt.Errorf("read first byte: %w", rerr)}
 					return
 				}
+				var directID string
+				if expectDirectImpersonation {
+					fc, ok := conn.(interface{ Fd() uintptr })
+					if !ok {
+						resCh <- result{err: errors.New("conn missing Fd()")}
+						return
+					}
+					sid, ierr := impersonatePipeClientSID(fc.Fd())
+					if ierr != nil {
+						resCh <- result{err: fmt.Errorf("direct impersonatePipeClientSID failed: %w", ierr)}
+						return
+					}
+					directID = sid
+				}
 				postCred, aerr2 := verifyPeerAuthAfterRead(conn)
 				if aerr2 != nil {
 					resCh <- result{err: fmt.Errorf("post-read verifyPeerAuthAfterRead: %w", aerr2)}
 					return
 				}
-				resCh <- result{preCred: preCred, postCred: postCred}
+				resCh <- result{preCred: preCred, postCred: postCred, directID: directID}
 			}()
+			<-acceptReady
 
 			closer, err := dialAndWrite(pipePath)
 			if err != nil {
@@ -314,10 +336,13 @@ func TestWindowsNamedPipeImpersonatePeerAuthAfterRead(t *testing.T) {
 			if res.preCred.SID != mySID || res.postCred.SID != mySID {
 				t.Fatalf("SID mismatch: pre=%q post=%q want=%q", res.preCred.SID, res.postCred.SID, mySID)
 			}
+			if expectDirectImpersonation && res.directID != mySID {
+				t.Fatalf("direct impersonatePipeClientSID SID = %q, want %q", res.directID, mySID)
+			}
 		})
 	}
 
-	runCase(t, "winio-dial", func(pipePath string) (io.Closer, error) {
+	runCase(t, "winio-dial", false, func(pipePath string) (io.Closer, error) {
 		c, err := dialEndpoint(pipePath, 3*time.Second)
 		if err != nil {
 			return nil, err
@@ -329,7 +354,7 @@ func TestWindowsNamedPipeImpersonatePeerAuthAfterRead(t *testing.T) {
 		return c, nil
 	})
 
-	runCase(t, "sqos-identification", func(pipePath string) (io.Closer, error) {
+	runCase(t, "sqos-identification", true, func(pipePath string) (io.Closer, error) {
 		// Mirrors .NET NamedPipeClientStream(..., TokenImpersonationLevel.Identification).
 		const (
 			securitySQOSPresent    = 0x00100000
@@ -339,17 +364,25 @@ func TestWindowsNamedPipeImpersonatePeerAuthAfterRead(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		h, err := windows.CreateFile(
-			ptr,
-			windows.GENERIC_READ|windows.GENERIC_WRITE,
-			0,
-			nil,
-			windows.OPEN_EXISTING,
-			securitySQOSPresent|securityIdentification,
-			0,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("CreateFile(SECURITY_IDENTIFICATION): %w", err)
+		var h windows.Handle
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			h, err = windows.CreateFile(
+				ptr,
+				windows.GENERIC_READ|windows.GENERIC_WRITE,
+				0,
+				nil,
+				windows.OPEN_EXISTING,
+				securitySQOSPresent|securityIdentification,
+				0,
+			)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, windows.ERROR_PIPE_BUSY) || time.Now().After(deadline) {
+				return nil, fmt.Errorf("CreateFile(SECURITY_IDENTIFICATION): %w", err)
+			}
+			time.Sleep(15 * time.Millisecond)
 		}
 		f := os.NewFile(uintptr(h), pipePath)
 		if _, err := f.Write([]byte("I")); err != nil {

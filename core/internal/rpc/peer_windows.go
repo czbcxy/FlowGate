@@ -18,13 +18,23 @@
 //     first NDJSON line is read and before any RPC method is dispatched, we
 //     extract the client's user SID directly from the Named Pipe handle via
 //     runtime.LockOSThread() + ImpersonateNamedPipeClient + OpenThreadToken +
-//     TokenUser + RevertToSelf(). This binds verification to npfs.sys's client
-//     security context directly and eliminates PID-reuse TOCTOU completely.
+//     TokenUser + RevertToSelf(). For clients opening the pipe with
+//     SECURITY_IDENTIFICATION or higher (such as the WinUI 3 .NET client using
+//     TokenImpersonationLevel.Identification), this binds verification directly
+//     to npfs.sys's client security context and eliminates PID-reuse TOCTOU
+//     completely. For clients that explicitly pass SECURITY_ANONYMOUS (such as
+//     github.com/Microsoft/go-winio's DialPipe, which sets
+//     SECURITY_SQOS_PRESENT|SECURITY_ANONYMOUS so a server cannot impersonate
+//     the client), OpenThreadToken returns ERROR_CANT_OPEN_ANONYMOUS (1347) and
+//     we fall back to the PID + GetProcessTimes creation-time + PID-consistency
+//     check while relying on Layer 1's kernel SDDL DACL (which already checked
+//     the client's real security token atomically at CreateFileW open time).
 //
 // Why DCE/RPC RPC_C_AUTHN_* is not used: FlowGate's local control plane uses a
 // lightweight NDJSON-over-IPC protocol shared across macOS (Unix Domain Socket)
 // and Windows (Named Pipe), not MSRPC/DCE-RPC (rpcrt4.dll). Kernel SDDL DACL
-// plus ImpersonateNamedPipeClient delivers equivalent OS-enforced client token
+// plus ImpersonateNamedPipeClient (with creation-time-hardened PID fallback for
+// SECURITY_ANONYMOUS go-winio clients) delivers equivalent OS-enforced client
 // authentication without introducing MSRPC IDL/endpoint complexity.
 package rpc
 
@@ -147,8 +157,24 @@ func effectiveAllowedPeerSIDs() []string {
 // verifyPeerAuth verifies the Named Pipe client immediately after Accept().
 // It tries kernel pipe impersonation first and falls back to PID->TokenUser
 // resolution with process creation-time and PID-consistency checks when called
-// before the first Read (when npfs.sys returns ERROR_CANNOT_IMPERSONATE).
+// before the first Read (ERROR_CANNOT_IMPERSONATE) or when the client opened
+// the pipe with SECURITY_ANONYMOUS (ERROR_CANT_OPEN_ANONYMOUS, e.g. go-winio
+// DialPipe).
 func verifyPeerAuth(conn net.Conn) (PeerCred, error) {
+	return verifyPipePeer(conn, false)
+}
+
+// verifyPeerAuthAfterRead verifies the Named Pipe client after the first byte
+// has been read from the pipe and before dispatching any RPC command. For
+// SECURITY_IDENTIFICATION+ clients (including the WinUI 3 .NET client), it
+// extracts the client's SID directly via ImpersonateNamedPipeClient; for
+// SECURITY_ANONYMOUS clients (go-winio DialPipe), it falls back to the
+// creation-time-hardened PID verification backed by Layer 1's kernel DACL.
+func verifyPeerAuthAfterRead(conn net.Conn) (PeerCred, error) {
+	return verifyPipePeer(conn, true)
+}
+
+func verifyPipePeer(conn net.Conn, postRead bool) (PeerCred, error) {
 	fc, ok := conn.(interface{ Fd() uintptr })
 	if !ok {
 		return PeerCred{}, errors.New("rpc: connection is not a named pipe")
@@ -157,29 +183,18 @@ func verifyPeerAuth(conn net.Conn) (PeerCred, error) {
 
 	clientSID, err := impersonatePipeClientSID(fd)
 	if err != nil {
-		if !errors.Is(err, windows.ERROR_CANNOT_IMPERSONATE) {
+		canFallback := errors.Is(err, windows.ERROR_CANT_OPEN_ANONYMOUS) ||
+			(!postRead && errors.Is(err, windows.ERROR_CANNOT_IMPERSONATE))
+		if !canFallback {
+			if postRead {
+				return PeerCred{}, fmt.Errorf("rpc: post-read impersonate peer SID: %w", err)
+			}
 			return PeerCred{}, fmt.Errorf("rpc: impersonate peer SID: %w", err)
 		}
 		clientSID, err = resolvePipeClientSIDByPID(fd)
 		if err != nil {
 			return PeerCred{}, err
 		}
-	}
-	return checkPeerSIDAuthorized(clientSID)
-}
-
-// verifyPeerAuthAfterRead verifies the Named Pipe client's kernel security
-// token directly via ImpersonateNamedPipeClient after the first byte has been
-// read from the pipe and before dispatching any RPC command. This eliminates
-// any PID-reuse TOCTOU window between Accept() and RPC execution.
-func verifyPeerAuthAfterRead(conn net.Conn) (PeerCred, error) {
-	fc, ok := conn.(interface{ Fd() uintptr })
-	if !ok {
-		return PeerCred{}, errors.New("rpc: connection is not a named pipe")
-	}
-	clientSID, err := impersonatePipeClientSID(fc.Fd())
-	if err != nil {
-		return PeerCred{}, fmt.Errorf("rpc: post-read impersonate peer SID: %w", err)
 	}
 	return checkPeerSIDAuthorized(clientSID)
 }
