@@ -1,8 +1,12 @@
 package engine
 
 import (
+	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"flowgate.local/core/internal/config"
@@ -130,5 +134,38 @@ func TestSubscriptionNodeCapTruncatesAndHints(t *testing.T) {
 	}
 	if res.Subscription.SupportedCount != maxSubscriptionNodes {
 		t.Fatalf("SupportedCount=%d, want %d", res.Subscription.SupportedCount, maxSubscriptionNodes)
+	}
+}
+
+func TestImportSubscriptionDefaultBlocksPrivateAndLoopbackInitialURLs(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	eng, err := New(config.DefaultConfig())
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	defer eng.Close()
+
+	for _, rawURL := range []string{
+		srv.URL,
+		"http://127.0.0.1:8080/sub",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/sub",
+		"http://[::1]/sub",
+		"http://[::ffff:127.0.0.1]/sub",
+		"http://localhost/sub",
+	} {
+		_, err := eng.ImportSubscription(context.Background(), ImportSubscriptionRequest{URL: rawURL})
+		if err == nil || !strings.Contains(err.Error(), "内网或本机") {
+			t.Fatalf("ImportSubscription(%q) should reject private/loopback URL, err=%v", rawURL, err)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("expected zero outbound connections to loopback test server, got %d", hits.Load())
 	}
 }

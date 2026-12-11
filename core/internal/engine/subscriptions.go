@@ -58,7 +58,7 @@ func (e *Engine) ImportSubscription(ctx context.Context, req ImportSubscriptionR
 	)
 
 	if rawURL != "" {
-		fetched, ferr := subscription.Fetch(ctx, rawURL, e.binder, req.UserAgent)
+		fetched, ferr := e.fetchSubscription(ctx, rawURL, req.UserAgent)
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -133,7 +133,7 @@ func (e *Engine) RefreshSubscription(ctx context.Context, subID string) (*Subscr
 		return nil, fmt.Errorf("订阅「%s」为本地文本导入，没有可刷新的远程链接", target.Name)
 	}
 
-	fetched, err := subscription.Fetch(ctx, target.URL, e.binder, "")
+	fetched, err := e.fetchSubscription(ctx, target.URL, "")
 	if err != nil {
 		return nil, err
 	}
@@ -466,6 +466,13 @@ func scrubRemovedTargets(cfg *config.Config, removed map[string]bool) {
 	if removed[cfg.DefaultTarget] {
 		cfg.DefaultTarget = config.TargetDirect
 	}
+}
+
+func (e *Engine) fetchSubscription(ctx context.Context, rawURL, userAgent string) (*subscription.FetchResult, error) {
+	if e.subFetcher != nil {
+		return e.subFetcher(ctx, rawURL, e.binder, userAgent)
+	}
+	return subscription.Fetch(ctx, rawURL, e.binder, userAgent)
 }
 
 func generateSubscriptionID(cfg *config.Config) string {
