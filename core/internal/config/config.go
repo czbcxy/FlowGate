@@ -115,9 +115,15 @@ type UtunConfig struct {
 	BindInterface string   `json:"bind_interface,omitempty"`
 }
 
-// RPCConfig configures the local Unix Domain Socket control plane.
+// RPCConfig configures the local RPC IPC control plane (Unix Domain Socket on
+// macOS/Linux or Named Pipe on Windows).
 type RPCConfig struct {
+	// SocketPath is the Unix Domain Socket path on POSIX platforms or the local
+	// Named Pipe path (\\.\pipe\FlowGate-<SID>) on Windows.
 	SocketPath string `json:"socket_path,omitempty"`
+	// SocketMode configures the POSIX octal permission bits for the Unix Domain
+	// Socket (default "0660"). It has no effect on Windows, where Named Pipe
+	// access is enforced via a restricted SDDL DACL instead of POSIX mode bits.
 	SocketMode string `json:"socket_mode,omitempty"`
 }
 

@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"strings"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 
 	"flowgate.local/core/internal/config"
@@ -27,12 +28,27 @@ type serviceRuntime interface {
 	Summary() string
 }
 
+func validateWindowsServiceSID(raw string) (string, error) {
+	canonical, err := config.ValidateAllowedUserSID(raw)
+	if err != nil {
+		return "", err
+	}
+	sidObj, err := windows.StringToSid(canonical)
+	if err != nil {
+		return "", fmt.Errorf("ConvertStringSidToSid(%q) failed: %w", canonical, err)
+	}
+	if !sidObj.IsValid() {
+		return "", fmt.Errorf("IsValidSid(%q) returned false", canonical)
+	}
+	return canonical, nil
+}
+
 // resolveWindowsAllowedSID validates -allowed-sid (if provided) or falls back
 // to the first valid user SID in envAllowedSID when running as a Windows service.
 func resolveWindowsAllowedSID(flagSID, envAllowedSID string, isService bool) (string, error) {
 	trimmedFlag := strings.TrimSpace(flagSID)
 	if trimmedFlag != "" {
-		canonical, err := config.ValidateAllowedUserSID(trimmedFlag)
+		canonical, err := validateWindowsServiceSID(trimmedFlag)
 		if err != nil {
 			return "", fmt.Errorf("invalid -allowed-sid: %w", err)
 		}
@@ -42,9 +58,16 @@ func resolveWindowsAllowedSID(flagSID, envAllowedSID string, isService bool) (st
 		return "", nil
 	}
 	for _, entry := range strings.FieldsFunc(envAllowedSID, func(r rune) bool { return r == ';' || r == ',' }) {
-		if canonical, err := config.ValidateAllowedUserSID(entry); err == nil {
-			return canonical, nil
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
 		}
+		canonical, err := validateWindowsServiceSID(trimmed)
+		if err != nil {
+			log.Printf("flowgated: ignoring invalid FLOWGATE_RPC_ALLOWED_SID entry %q: %v", trimmed, err)
+			continue
+		}
+		return canonical, nil
 	}
 	return "", nil
 }

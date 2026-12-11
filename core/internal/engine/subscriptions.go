@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,7 +59,7 @@ func (e *Engine) ImportSubscription(ctx context.Context, req ImportSubscriptionR
 	)
 
 	if rawURL != "" {
-		fetched, ferr := subscription.Fetch(ctx, rawURL, e.binder, req.UserAgent)
+		fetched, ferr := e.fetchSubscription(ctx, rawURL, req.UserAgent)
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -133,7 +134,7 @@ func (e *Engine) RefreshSubscription(ctx context.Context, subID string) (*Subscr
 		return nil, fmt.Errorf("订阅「%s」为本地文本导入，没有可刷新的远程链接", target.Name)
 	}
 
-	fetched, err := subscription.Fetch(ctx, target.URL, e.binder, "")
+	fetched, err := e.fetchSubscription(ctx, target.URL, "")
 	if err != nil {
 		return nil, err
 	}
@@ -398,13 +399,115 @@ func (e *Engine) applySubscriptionPayload(
 	}, nil
 }
 
-// stableTunnelID derives a deterministic ID from the node's identity
-// (type + host:port) rather than its position in the subscription list, so a
-// provider-side reorder doesn't remap or silently reset user policies via
-// scrubRemovedTargets.
+// stableTunnelID derives a deterministic ID from the node's normalized
+// identity, credentials, TLS, and transport parameters rather than its list
+// position. Including credential and transport fields disambiguates nodes that
+// share the same type + host:port (e.g., CDN edge nodes with distinct UUIDs,
+// passwords, WS paths, or SNIs) so provider-side reorders cannot swap collision
+// suffixes or silently rebind user policies. True duplicate entries with
+// identical identity, credentials, and transport still fall back to collision
+// suffixes in applySubscriptionPayload.
 func stableTunnelID(subID string, t config.Tunnel) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s", t.Type, strings.ToLower(strings.TrimSpace(t.Address)))))
+	h := sha256.New()
+	writeHashField := func(k, v string) {
+		_, _ = fmt.Fprintf(h, "%s=%d:%s\n", k, len(v), v)
+	}
+
+	typ := strings.ToLower(strings.TrimSpace(t.Type))
+	writeHashField("type", typ)
+	writeHashField("addr", strings.ToLower(strings.TrimSpace(t.Address)))
+	writeHashField("user", strings.TrimSpace(t.Username))
+	writeHashField("pass", t.Password)
+
+	cipher := strings.ToLower(strings.TrimSpace(t.Cipher))
+	switch typ {
+	case config.TunnelTypeShadowsocks:
+		if norm, ok := config.NormalizeShadowsocksCipher(t.Cipher); ok {
+			cipher = norm
+		}
+	case config.TunnelTypeVMess:
+		if norm, ok := config.NormalizeVMessCipher(t.Cipher); ok {
+			cipher = norm
+		}
+	}
+	writeHashField("cipher", cipher)
+
+	uuidVal := strings.ToLower(strings.TrimSpace(t.UUID))
+	if parsed, err := config.ParseUUID(uuidVal); err == nil {
+		uuidVal = hex.EncodeToString(parsed[:])
+	}
+	writeHashField("uuid", uuidVal)
+	writeHashField("alter_id", strconv.Itoa(t.AlterID))
+	writeHashField("flow", strings.ToLower(strings.TrimSpace(t.Flow)))
+
+	writeHashField("tls", boolBit(t.TLS.Enabled))
+	writeHashField("sni", strings.ToLower(strings.TrimSpace(t.TLS.ServerName)))
+	writeHashField("skip_verify", boolBit(t.TLS.InsecureSkipVerify))
+	alpnNorm := make([]string, 0, len(t.TLS.ALPN))
+	for _, a := range t.TLS.ALPN {
+		if v := strings.TrimSpace(a); v != "" {
+			alpnNorm = append(alpnNorm, v)
+		}
+	}
+	writeHashField("alpn_count", strconv.Itoa(len(alpnNorm)))
+	for i, a := range alpnNorm {
+		writeHashField(fmt.Sprintf("alpn[%d]", i), a)
+	}
+
+	trType := config.TransportTCP
+	trPath := ""
+	trHost := ""
+	var trHeaders []string
+	if t.Transport != nil {
+		if v := strings.ToLower(strings.TrimSpace(t.Transport.Type)); v != "" {
+			trType = v
+		}
+		trPath = strings.TrimSpace(t.Transport.Path)
+		trHost = strings.ToLower(strings.TrimSpace(t.Transport.Host))
+		if len(t.Transport.Headers) > 0 {
+			type kv struct {
+				lk string
+				rk string
+				v  string
+			}
+			pairs := make([]kv, 0, len(t.Transport.Headers))
+			for k, v := range t.Transport.Headers {
+				pairs = append(pairs, kv{
+					lk: strings.ToLower(strings.TrimSpace(k)),
+					rk: k,
+					v:  strings.TrimSpace(v),
+				})
+			}
+			sort.Slice(pairs, func(i, j int) bool {
+				if pairs[i].lk != pairs[j].lk {
+					return pairs[i].lk < pairs[j].lk
+				}
+				return pairs[i].rk < pairs[j].rk
+			})
+			trHeaders = make([]string, 0, len(pairs)*2)
+			for _, p := range pairs {
+				trHeaders = append(trHeaders, p.lk, p.v)
+			}
+		}
+	}
+	writeHashField("tr_type", trType)
+	writeHashField("tr_path", trPath)
+	writeHashField("tr_host", trHost)
+	writeHashField("tr_hdr_count", strconv.Itoa(len(trHeaders)/2))
+	for i := 0; i+1 < len(trHeaders); i += 2 {
+		writeHashField(fmt.Sprintf("tr_hdr_k[%d]", i/2), trHeaders[i])
+		writeHashField(fmt.Sprintf("tr_hdr_v[%d]", i/2), trHeaders[i+1])
+	}
+
+	sum := h.Sum(nil)
 	return fmt.Sprintf("%s-%s", subID, hex.EncodeToString(sum[:5]))
+}
+
+func boolBit(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
 }
 
 func scrubRemovedTargets(cfg *config.Config, removed map[string]bool) {
@@ -466,6 +569,13 @@ func scrubRemovedTargets(cfg *config.Config, removed map[string]bool) {
 	if removed[cfg.DefaultTarget] {
 		cfg.DefaultTarget = config.TargetDirect
 	}
+}
+
+func (e *Engine) fetchSubscription(ctx context.Context, rawURL, userAgent string) (*subscription.FetchResult, error) {
+	if e.subFetcher != nil {
+		return e.subFetcher(ctx, rawURL, e.binder, userAgent)
+	}
+	return subscription.Fetch(ctx, rawURL, e.binder, userAgent)
 }
 
 func generateSubscriptionID(cfg *config.Config) string {

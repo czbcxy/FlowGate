@@ -14,6 +14,7 @@ import (
 	"flowgate.local/core/internal/dns"
 	"flowgate.local/core/internal/platform"
 	"flowgate.local/core/internal/policy"
+	"flowgate.local/core/internal/subscription"
 )
 
 // StatusSnapshot describes the live operational state of FlowGate's dual-gear engine.
@@ -52,6 +53,15 @@ func WithTunDevice(dev platform.TunDevice) Option {
 	return func(e *Engine) { e.injectedTun = dev }
 }
 
+// SubscriptionFetchFunc downloads and parses a remote subscription URL.
+type SubscriptionFetchFunc func(ctx context.Context, rawURL string, binder platform.SocketBinder, userAgent string) (*subscription.FetchResult, error)
+
+// WithSubscriptionFetcher overrides the default remote subscription fetcher
+// (used in integration tests with httptest servers without weakening default SSRF guards).
+func WithSubscriptionFetcher(fn SubscriptionFetchFunc) Option {
+	return func(e *Engine) { e.subFetcher = fn }
+}
+
 // Engine is FlowGate's unified Dual-Gear routing core.
 type Engine struct {
 	gearMu sync.Mutex // serializes Start / SwitchMode / ReloadConfig / Close without blocking request readers
@@ -70,6 +80,7 @@ type Engine struct {
 	gateway           *LocalGateway
 	tunStack          *TunStack
 	injectedTun       platform.TunDevice
+	subFetcher        SubscriptionFetchFunc
 	running           bool
 	startedAt         time.Time
 }

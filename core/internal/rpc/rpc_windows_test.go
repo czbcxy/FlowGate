@@ -12,10 +12,12 @@ package rpc
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -41,13 +43,119 @@ func uniqueTestPipePath(prefix string) string {
 }
 
 func TestWindowsNamedPipeRejectsInvalidPath(t *testing.T) {
-	srv, err := NewServer(nil, `/tmp/not-a-pipe.sock`, "0660", nil)
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
+	invalidPaths := []string{
+		`/tmp/not-a-pipe.sock`,
+		`\\.\pipe\`,
+		`\\remote-host\pipe\FlowGate`,
+		`C:\Temp\flowgate.sock`,
+		`FlowGate-no-prefix`,
 	}
-	if err := srv.Start(); err == nil {
-		_ = srv.Close()
-		t.Fatal("expected Start to reject non-pipe path on Windows")
+	for _, path := range invalidPaths {
+		srv, err := NewServer(nil, path, "0660", nil)
+		if err != nil {
+			t.Fatalf("NewServer(%q): %v", path, err)
+		}
+		if err := srv.Start(); err == nil {
+			_ = srv.Close()
+			t.Fatalf("expected Start to reject invalid pipe path %q on Windows", path)
+		}
+	}
+}
+
+func TestWindowsAllowedSIDEnvLogsInvalidEntriesAndKeepsValid(t *testing.T) {
+	t.Cleanup(func() { _ = SetAllowedPeerSIDs(nil) })
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	const (
+		valid1 = "S-1-5-21-100-200-300-1001"
+		valid2 = "S-1-5-21-100-200-300-1002"
+	)
+	badEntries := []string{
+		"not-a-sid",
+		"WD",
+		"S-1-1-0",
+		"S-1-5-11",
+		"S-1-5-21-1)(A)",
+	}
+	t.Setenv("FLOWGATE_RPC_ALLOWED_SID", strings.Join([]string{
+		valid1,
+		badEntries[0],
+		badEntries[1],
+		badEntries[2],
+		badEntries[3],
+		badEntries[4],
+		"S-1-5-21-9)(A;;GA;;;WD",
+		valid2,
+		"   ",
+	}, "; "))
+
+	sddl := pipeSecurityDescriptor()
+	if !strings.Contains(sddl, "(A;;GA;;;"+valid1+")") || !strings.Contains(sddl, "(A;;GA;;;"+valid2+")") {
+		t.Fatalf("expected valid SIDs in SDDL, got: %q", sddl)
+	}
+	for _, bad := range badEntries {
+		if strings.Contains(sddl, bad) {
+			t.Fatalf("invalid SID %q leaked into SDDL: %q", bad, sddl)
+		}
+	}
+	if strings.Contains(sddl, "S-1-5-21-9") {
+		t.Fatalf("injected SDDL fragment leaked into SDDL: %q", sddl)
+	}
+	if !allowedPeerSID(valid1) || !allowedPeerSID(valid2) {
+		t.Fatalf("expected valid SIDs to remain authorized despite mixed invalid entries")
+	}
+
+	logged := logBuf.String()
+	for _, bad := range append(append([]string(nil), badEntries...), "S-1-5-21-9)(A") {
+		if !strings.Contains(logged, bad) {
+			t.Errorf("expected log.Printf warning naming invalid FLOWGATE_RPC_ALLOWED_SID entry %q, got log:\n%s", bad, logged)
+		}
+	}
+
+	// Verify validateWindowsAllowedSID exercises Win32 ConvertStringSidToSidW directly.
+	if got, err := validateWindowsAllowedSID(" " + strings.ToLower(valid1) + " "); err != nil || got != valid1 {
+		t.Fatalf("validateWindowsAllowedSID valid failed: got=%q err=%v", got, err)
+	}
+	for _, bad := range badEntries {
+		if _, err := validateWindowsAllowedSID(bad); err == nil {
+			t.Errorf("validateWindowsAllowedSID(%q) unexpectedly succeeded", bad)
+		}
+	}
+}
+
+func TestWindowsAuthorizePeerSIDRejectsUnauthorized(t *testing.T) {
+	t.Cleanup(func() { _ = SetAllowedPeerSIDs(nil) })
+	t.Setenv("FLOWGATE_RPC_ALLOWED_SID", "")
+
+	const (
+		daemonSID  = "S-1-5-21-111-222-333-1001"
+		allowedSID = "S-1-5-21-111-222-333-1002"
+		otherSID   = "S-1-5-21-999-888-777-1099"
+	)
+	if !authorizePeerSID(daemonSID, daemonSID) {
+		t.Fatal("daemon's own SID must be authorized")
+	}
+	if !authorizePeerSID(localSystemSID, daemonSID) {
+		t.Fatal("LocalSystem SID must be authorized")
+	}
+	if authorizePeerSID(otherSID, daemonSID) {
+		t.Fatal("unrelated user SID must be rejected")
+	}
+	if authorizePeerSID("S-1-1-0", daemonSID) {
+		t.Fatal("Everyone SID must be rejected")
+	}
+	if err := SetAllowedPeerSIDs([]string{allowedSID}); err != nil {
+		t.Fatalf("SetAllowedPeerSIDs: %v", err)
+	}
+	if !authorizePeerSID(allowedSID, daemonSID) {
+		t.Fatal("explicitly allowlisted SID must be authorized")
+	}
+	if authorizePeerSID(otherSID, daemonSID) {
+		t.Fatal("non-allowlisted SID must remain rejected")
 	}
 }
 
@@ -138,6 +246,211 @@ func TestWindowsNamedPipeDirectPeerAuth(t *testing.T) {
 	}
 	if res.cred.SID != mySID {
 		t.Fatalf("peer SID mismatch: got %q, want %q", res.cred.SID, mySID)
+	}
+}
+
+// TestWindowsNamedPipeImpersonatePeerAuthAfterRead verifies that once a byte is
+// read from the Named Pipe, verifyPeerAuthAfterRead extracts the client's
+// security token SID directly via ImpersonateNamedPipeClient + OpenThreadToken +
+// TokenUser + RevertToSelf — both for standard DialPipe clients and for
+// SECURITY_IDENTIFICATION clients (matching .NET NamedPipeClientStream with
+// TokenImpersonationLevel.Identification).
+func TestWindowsNamedPipeImpersonatePeerAuthAfterRead(t *testing.T) {
+	mySID, err := currentUserSID()
+	if err != nil || mySID == "" {
+		t.Fatalf("currentUserSID failed: sid=%q err=%v", mySID, err)
+	}
+
+	runCase := func(t *testing.T, name string, expectDirectImpersonation bool, dialAndWrite func(pipePath string) (io.Closer, error)) {
+		t.Run(name, func(t *testing.T) {
+			pipePath := uniqueTestPipePath("impersonate-" + name)
+			srv, err := NewServer(nil, pipePath, "0660", nil)
+			if err != nil {
+				t.Fatalf("NewServer: %v", err)
+			}
+			ln, err := srv.listenEndpoint()
+			if err != nil {
+				t.Fatalf("listenEndpoint: %v", err)
+			}
+			defer ln.Close()
+
+			type result struct {
+				preCred  PeerCred
+				postCred PeerCred
+				directID string
+				err      error
+			}
+			acceptReady := make(chan struct{})
+			resCh := make(chan result, 1)
+			go func() {
+				close(acceptReady)
+				conn, aerr := ln.Accept()
+				if aerr != nil {
+					resCh <- result{err: aerr}
+					return
+				}
+				defer conn.Close()
+				preCred, perr := verifyPeerAuth(conn)
+				if perr != nil {
+					resCh <- result{err: fmt.Errorf("pre-read verifyPeerAuth: %w", perr)}
+					return
+				}
+				buf := make([]byte, 1)
+				if _, rerr := io.ReadFull(conn, buf); rerr != nil {
+					resCh <- result{err: fmt.Errorf("read first byte: %w", rerr)}
+					return
+				}
+				var directID string
+				if expectDirectImpersonation {
+					fc, ok := conn.(interface{ Fd() uintptr })
+					if !ok {
+						resCh <- result{err: errors.New("conn missing Fd()")}
+						return
+					}
+					sid, ierr := impersonatePipeClientSID(fc.Fd())
+					if ierr != nil {
+						resCh <- result{err: fmt.Errorf("direct impersonatePipeClientSID failed: %w", ierr)}
+						return
+					}
+					directID = sid
+				}
+				postCred, aerr2 := verifyPeerAuthAfterRead(conn)
+				if aerr2 != nil {
+					resCh <- result{err: fmt.Errorf("post-read verifyPeerAuthAfterRead: %w", aerr2)}
+					return
+				}
+				resCh <- result{preCred: preCred, postCred: postCred, directID: directID}
+			}()
+			<-acceptReady
+
+			closer, err := dialAndWrite(pipePath)
+			if err != nil {
+				t.Fatalf("dialAndWrite: %v", err)
+			}
+			defer closer.Close()
+
+			res := <-resCh
+			if res.err != nil {
+				t.Fatalf("impersonation peer auth failed: %v", res.err)
+			}
+			if res.preCred.SID != mySID || res.postCred.SID != mySID {
+				t.Fatalf("SID mismatch: pre=%q post=%q want=%q", res.preCred.SID, res.postCred.SID, mySID)
+			}
+			if expectDirectImpersonation && res.directID != mySID {
+				t.Fatalf("direct impersonatePipeClientSID SID = %q, want %q", res.directID, mySID)
+			}
+		})
+	}
+
+	runCase(t, "winio-dial", false, func(pipePath string) (io.Closer, error) {
+		c, err := dialEndpoint(pipePath, 3*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := c.Write([]byte("X")); err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+		return c, nil
+	})
+
+	runCase(t, "sqos-identification", true, func(pipePath string) (io.Closer, error) {
+		// Mirrors .NET NamedPipeClientStream(..., TokenImpersonationLevel.Identification).
+		const (
+			securitySQOSPresent    = 0x00100000
+			securityIdentification = 0x00010000
+		)
+		ptr, err := windows.UTF16PtrFromString(pipePath)
+		if err != nil {
+			return nil, err
+		}
+		var h windows.Handle
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			h, err = windows.CreateFile(
+				ptr,
+				windows.GENERIC_READ|windows.GENERIC_WRITE,
+				0,
+				nil,
+				windows.OPEN_EXISTING,
+				securitySQOSPresent|securityIdentification,
+				0,
+			)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, windows.ERROR_PIPE_BUSY) || time.Now().After(deadline) {
+				return nil, fmt.Errorf("CreateFile(SECURITY_IDENTIFICATION): %w", err)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		f := os.NewFile(uintptr(h), pipePath)
+		if _, err := f.Write([]byte("I")); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		return f, nil
+	})
+}
+
+func TestWindowsNamedPipeConcurrentClients(t *testing.T) {
+	pipePath := uniqueTestPipePath("concurrent")
+	cfg := config.DefaultConfig()
+	cfg.ProfileName = "Concurrent Pipe Test"
+	cfg.Engine.Mode = config.ModeLocalGateway
+	cfg.Engine.LocalGateway.ListenAddr = "127.0.0.1:0"
+	cfg.Engine.RPC.SocketPath = pipePath
+	cfg.ApplyDefaults()
+
+	eng, err := engine.New(cfg)
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	if err := eng.Start(); err != nil {
+		t.Fatalf("engine.Start: %v", err)
+	}
+	defer eng.Close()
+
+	srv, err := NewServer(eng, pipePath, "0660", nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Close()
+
+	const clients = 8
+	const callsPerClient = 4
+	errCh := make(chan error, clients)
+	var wg sync.WaitGroup
+	for i := 0; i < clients; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			c, err := Dial(pipePath)
+			if err != nil {
+				errCh <- fmt.Errorf("client %d Dial: %w", id, err)
+				return
+			}
+			defer c.Close()
+			for j := 0; j < callsPerClient; j++ {
+				var st engine.StatusSnapshot
+				if err := c.Call("status", nil, &st); err != nil {
+					errCh <- fmt.Errorf("client %d call %d status: %w", id, j, err)
+					return
+				}
+				if !st.Running || st.ProfileName != "Concurrent Pipe Test" {
+					errCh <- fmt.Errorf("client %d call %d unexpected status: %+v", id, j, st)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }
 

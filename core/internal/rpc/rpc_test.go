@@ -7,9 +7,12 @@ package rpc
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +23,7 @@ import (
 	"flowgate.local/core/internal/config"
 	"flowgate.local/core/internal/dialer"
 	"flowgate.local/core/internal/engine"
+	"flowgate.local/core/internal/platform"
 	"flowgate.local/core/internal/policy"
 	"flowgate.local/core/internal/subscription"
 )
@@ -456,7 +460,43 @@ proxies:
 	cfg.Engine.RPC.SocketPath = sockPath
 	cfg.ApplyDefaults()
 
-	eng, err := engine.New(cfg)
+	testSubFetcher := func(ctx context.Context, rawURL string, _ platform.SocketBinder, _ string) (*subscription.FetchResult, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := subServer.Client().Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		}
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		parsed, err := subscription.ParseContent(body)
+		if err != nil {
+			return nil, err
+		}
+		suggestedName := subscription.ParseContentDispositionName(resp.Header.Get("Content-Disposition"))
+		if suggestedName == "" {
+			if u, perr := url.Parse(rawURL); perr == nil {
+				suggestedName = u.Hostname()
+			}
+		}
+		return &subscription.FetchResult{
+			URL:               rawURL,
+			SuggestedName:     suggestedName,
+			UserInfo:          subscription.ParseUserInfoHeader(resp.Header.Get("Subscription-Userinfo")),
+			UpdateIntervalHrs: subscription.ParseUpdateIntervalHeader(resp.Header.Get("Profile-Update-Interval")),
+			Parsed:            parsed,
+		}, nil
+	}
+
+	eng, err := engine.New(cfg, engine.WithSubscriptionFetcher(testSubFetcher))
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
 	}
