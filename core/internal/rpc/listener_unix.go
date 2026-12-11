@@ -1,7 +1,8 @@
-//go:build darwin
+//go:build !windows
 
-// macOS RPC transport: Unix Domain Socket with mkdir 0750 / chmod socketMode /
-// optional FLOWGATE_RPC_ALLOWED_UID chown (Privileged Helper mode).
+// POSIX RPC transport (macOS, Linux, BSD): Unix Domain Socket with mkdir 0750,
+// chmod socketMode, and optional FLOWGATE_RPC_ALLOWED_UID chown when running as
+// root (e.g., macOS Privileged Helper mode).
 package rpc
 
 import (

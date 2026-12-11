@@ -131,15 +131,18 @@
         "rpc": {
           "type": "object",
           "additionalProperties": false,
+          "description": "Local RPC IPC control plane settings (Unix Domain Socket on macOS/Linux; Named Pipe on Windows).",
           "properties": {
             "socket_path": {
               "type": "string",
-              "default": "/tmp/flowgate-flowgated.sock"
+              "default": "/tmp/flowgate-flowgated.sock",
+              "description": "Local RPC IPC endpoint path: Unix Domain Socket path on macOS/Linux or local Named Pipe path (\\\\.\\pipe\\FlowGate-<SID>) on Windows."
             },
             "socket_mode": {
               "type": "string",
               "pattern": "^0[0-7]{3}$",
-              "default": "0660"
+              "default": "0660",
+              "description": "POSIX octal file permission bits for the Unix Domain Socket on macOS/Linux (default 0660). Has no effect on Windows, where the Named Pipe is always protected by a restricted SDDL DACL (pipe owner, LocalSystem, and explicitly allowlisted user SIDs)."
             }
           }
         }

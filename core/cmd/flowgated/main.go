@@ -142,7 +142,7 @@ func main() {
 		configPath     = flag.String("config", "", "Path to FlowGate JSON configuration file")
 		modeFlag       = flag.String("mode", "", "Override engine mode (local_gateway or utun_tun)")
 		listenFlag     = flag.String("listen", "", "Override local_gateway listen address (e.g. 127.0.0.1:7890)")
-		socketFlag     = flag.String("socket", "", "Override RPC IPC endpoint path (Unix socket or Windows Named Pipe)")
+		socketFlag     = flag.String("socket", "", `Override RPC IPC endpoint path (Unix Domain Socket on macOS/Linux, e.g. /tmp/flowgate-flowgated.sock, or Windows Named Pipe, e.g. \\.\pipe\FlowGate-<SID>)`)
 		templateID     = flag.String("template", "", "Initialize from a built-in scenario template ID")
 		serviceFlag    = flag.Bool("service", false, "Run under the Windows Service Control Manager (SCM)")
 		allowedSIDFlag = flag.String("allowed-sid", "", "Windows user SID authorized for service Named Pipe RPC (e.g. S-1-5-21-...)")

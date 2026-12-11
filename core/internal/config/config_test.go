@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -162,5 +163,40 @@ func TestJSONSchemaFileIsValidJSON(t *testing.T) {
 	}
 	if doc["title"] != "FlowGate Configuration Schema" {
 		t.Fatalf("unexpected schema title: %v", doc["title"])
+	}
+
+	// Verify engine.rpc.socket_mode explicitly documents POSIX-only scope and
+	// Windows Named Pipe SDDL DACL behavior.
+	defs, _ := doc["$defs"].(map[string]any)
+	engineCfg, _ := defs["EngineConfig"].(map[string]any)
+	engineProps, _ := engineCfg["properties"].(map[string]any)
+	rpcCfg, _ := engineProps["rpc"].(map[string]any)
+	rpcProps, _ := rpcCfg["properties"].(map[string]any)
+	socketMode, _ := rpcProps["socket_mode"].(map[string]any)
+	desc, _ := socketMode["description"].(string)
+	if !strings.Contains(desc, "Windows") || !strings.Contains(desc, "SDDL") || !strings.Contains(desc, "Unix Domain Socket") {
+		t.Fatalf("expected engine.rpc.socket_mode description to document POSIX Unix Domain Socket scope and Windows SDDL DACL non-effect, got: %q", desc)
+	}
+	socketPath, _ := rpcProps["socket_path"].(map[string]any)
+	pathDesc, _ := socketPath["description"].(string)
+	if !strings.Contains(pathDesc, "Named Pipe") || !strings.Contains(pathDesc, "Unix Domain Socket") {
+		t.Fatalf("expected engine.rpc.socket_path description to cover both Unix Domain Socket and Windows Named Pipe, got: %q", pathDesc)
+	}
+}
+
+func TestConfigSocketModeValidationContract(t *testing.T) {
+	for _, valid := range []string{"0600", "0660", "0640", "0666"} {
+		cfg := DefaultConfig()
+		cfg.Engine.RPC.SocketMode = valid
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("Validate() unexpectedly rejected valid socket_mode %q: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{"660", "0888", "06600", "abc", "rw-rw----"} {
+		cfg := DefaultConfig()
+		cfg.Engine.RPC.SocketMode = invalid
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("Validate() unexpectedly accepted invalid socket_mode %q", invalid)
+		}
 	}
 }
