@@ -190,9 +190,17 @@ func (s *Server) handleConn(conn net.Conn) {
 		return
 	}
 
+	postReadVerified := false
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
+		if !postReadVerified {
+			if _, err := verifyPeerAuthAfterRead(conn); err != nil {
+				_ = writeNDJSONWithTimeout(conn, Response{OK: false, Error: err.Error()}, s.getWriteTimeout())
+				return
+			}
+			postReadVerified = true
+		}
 		line := scanner.Bytes()
 		if len(line) == 0 {
 			continue

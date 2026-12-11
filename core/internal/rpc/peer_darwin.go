@@ -73,3 +73,9 @@ func verifyPeerAuth(conn net.Conn) (PeerCred, error) {
 	}
 	return PeerCred{UID: cred.Uid, GID: gid}, nil
 }
+
+// verifyPeerAuthAfterRead is a no-op on macOS because LOCAL_PEERCRED reads the
+// kernel-captured socket peer credentials atomically at connect time.
+func verifyPeerAuthAfterRead(conn net.Conn) (PeerCred, error) {
+	return PeerCred{}, nil
+}
