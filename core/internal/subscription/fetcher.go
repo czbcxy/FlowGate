@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -33,6 +34,22 @@ type fetchOptions struct {
 	resolver  ipAddrResolver
 	dialRaw   func(ctx context.Context, network, addr string) (net.Conn, error)
 	tlsConfig *tls.Config
+	// allowPrivate relaxes every SSRF private/loopback guard below. Reachable
+	// only through the FLOWGATE_SUBSCRIPTION_ALLOW_PRIVATE env opt-in in Fetch —
+	// never set it on production paths.
+	allowPrivate bool
+}
+
+// allowPrivateTargetsEnv is the explicit test/CI-only escape hatch for SSRF
+// guarding: when set to "1" or "true", Fetch skips private/loopback rejections
+// so end-to-end tests can serve subscriptions from 127.0.0.1/::1. It is opt-in
+// per daemon process (set it on the flowgated test spawn only) and must never
+// be enabled in production builds or real deployments.
+const allowPrivateTargetsEnv = "FLOWGATE_SUBSCRIPTION_ALLOW_PRIVATE"
+
+func privateTargetsAllowedByEnv() bool {
+	v := strings.TrimSpace(os.Getenv(allowPrivateTargetsEnv))
+	return v == "1" || strings.EqualFold(v, "true")
 }
 
 // blockedIPPrefixes covers non-public, CGNAT, benchmarking/Fake-IP, NAT64, and
@@ -106,12 +123,12 @@ func isPrivateHostLiteralOrLocalName(hostname string) bool {
 	return isBlockedHostname(hostname)
 }
 
-func validateInitialSubscriptionURL(rawURL string) (*url.URL, error) {
+func validateInitialSubscriptionURL(rawURL string, allowPrivate bool) (*url.URL, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("无效的订阅链接 %q（需以 http:// 或 https:// 开头）", rawURL)
 	}
-	if isPrivateHostLiteralOrLocalName(u.Hostname()) {
+	if !allowPrivate && isPrivateHostLiteralOrLocalName(u.Hostname()) {
 		return nil, fmt.Errorf("订阅请求被拒绝：目标 %q 指向内网或本机地址", u.Host)
 	}
 	return u, nil
@@ -153,6 +170,7 @@ func sameOrigin(a, b *url.URL) bool {
 func safeDialContext(
 	resolver ipAddrResolver,
 	rawDial func(ctx context.Context, network, addr string) (net.Conn, error),
+	allowPrivate bool,
 ) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
@@ -165,13 +183,13 @@ func safeDialContext(
 		}
 
 		if ip, err := parseHostIP(host); err == nil {
-			if ipIsPrivateOrLocal(ip) {
+			if !allowPrivate && ipIsPrivateOrLocal(ip) {
 				return nil, fmt.Errorf("订阅请求被拒绝：目标 %q 指向内网或本机地址", addr)
 			}
 			return rawDial(ctx, network, net.JoinHostPort(ip.Unmap().WithZone("").String(), port))
 		}
 
-		if isBlockedHostname(host) {
+		if !allowPrivate && isBlockedHostname(host) {
 			return nil, fmt.Errorf("订阅请求被拒绝：目标 %q 指向内网或本机地址", addr)
 		}
 
@@ -190,7 +208,7 @@ func safeDialContext(
 				return nil, fmt.Errorf("解析订阅域名 %q 返回无效 IP 地址", host)
 			}
 			nip = nip.Unmap().WithZone("")
-			if ipIsPrivateOrLocal(nip) {
+			if !allowPrivate && ipIsPrivateOrLocal(nip) {
 				return nil, fmt.Errorf("订阅请求被拒绝：目标 %q 解析到内网或本机地址 %s", host, nip.String())
 			}
 			verified = append(verified, nip)
@@ -216,7 +234,7 @@ func safeDialContext(
 // sensitive headers (Authorization, Proxy-Authorization, Cookie) on cross-origin
 // redirects. Domain DNS resolution is deferred to safeDialContext so each hop
 // performs at most one DNS lookup.
-func subscriptionRedirectCheck(req *http.Request, via []*http.Request) error {
+func subscriptionRedirectCheck(req *http.Request, via []*http.Request, allowPrivate bool) error {
 	if len(via) >= maxSubscriptionRedirects {
 		return fmt.Errorf("订阅重定向次数超过上限（%d 次）", maxSubscriptionRedirects)
 	}
@@ -227,7 +245,7 @@ func subscriptionRedirectCheck(req *http.Request, via []*http.Request) error {
 	if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 		return fmt.Errorf("订阅重定向到不支持的协议 %q", req.URL.Scheme)
 	}
-	if isPrivateHostLiteralOrLocalName(req.URL.Hostname()) {
+	if !allowPrivate && isPrivateHostLiteralOrLocalName(req.URL.Hostname()) {
 		return fmt.Errorf("订阅重定向被拒绝：目标 %q 指向内网或本机地址", req.URL.Host)
 	}
 	if !sameOrigin(prev, req.URL) {
@@ -251,12 +269,14 @@ type FetchResult struct {
 // (enforced via SocketBinder so TUN mode never loops), enforces SSRF guards on the
 // initial URL, redirects, and resolved IPs, extracts quota headers, and parses nodes.
 func Fetch(ctx context.Context, rawURL string, binder platform.SocketBinder, userAgent string) (*FetchResult, error) {
-	return fetchWithOptions(ctx, rawURL, binder, userAgent, fetchOptions{})
+	return fetchWithOptions(ctx, rawURL, binder, userAgent, fetchOptions{
+		allowPrivate: privateTargetsAllowedByEnv(),
+	})
 }
 
 func fetchWithOptions(ctx context.Context, rawURL string, binder platform.SocketBinder, userAgent string, opts fetchOptions) (*FetchResult, error) {
 	rawURL = strings.TrimSpace(rawURL)
-	u, err := validateInitialSubscriptionURL(rawURL)
+	u, err := validateInitialSubscriptionURL(rawURL, opts.allowPrivate)
 	if err != nil {
 		return nil, err
 	}
@@ -280,7 +300,7 @@ func fetchWithOptions(ctx context.Context, rawURL string, binder platform.Socket
 
 	transport := &http.Transport{
 		Proxy:                  nil, // Always direct via physical uplink to prevent local gateway loops
-		DialContext:            safeDialContext(resolver, rawDial),
+		DialContext:            safeDialContext(resolver, rawDial, opts.allowPrivate),
 		TLSClientConfig:        opts.tlsConfig,
 		TLSHandshakeTimeout:    10 * time.Second,
 		ResponseHeaderTimeout:  15 * time.Second,
@@ -290,9 +310,11 @@ func fetchWithOptions(ctx context.Context, rawURL string, binder platform.Socket
 	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
-		Transport:     transport,
-		Timeout:       25 * time.Second,
-		CheckRedirect: subscriptionRedirectCheck,
+		Transport: transport,
+		Timeout:   25 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return subscriptionRedirectCheck(req, via, opts.allowPrivate)
+		},
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)

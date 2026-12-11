@@ -498,19 +498,19 @@ func TestSubscriptionRedirectCheck(t *testing.T) {
 	}
 
 	// Redirect depth limit.
-	err := subscriptionRedirectCheck(mustReq("https://sub.example.com/next"), newRedirectVia(maxSubscriptionRedirects, "https://sub.example.com/sub"))
+	err := subscriptionRedirectCheck(mustReq("https://sub.example.com/next"), newRedirectVia(maxSubscriptionRedirects, "https://sub.example.com/sub"), false)
 	if err == nil || !strings.Contains(err.Error(), "超过上限") {
 		t.Fatalf("redirect depth limit: err=%v", err)
 	}
 
 	// https -> http downgrade.
-	err = subscriptionRedirectCheck(mustReq("http://sub.example.com/x"), newRedirectVia(1, "https://sub.example.com/sub"))
+	err = subscriptionRedirectCheck(mustReq("http://sub.example.com/x"), newRedirectVia(1, "https://sub.example.com/sub"), false)
 	if err == nil || !strings.Contains(err.Error(), "降级") {
 		t.Fatalf("https->http downgrade: err=%v", err)
 	}
 
 	// Unsupported scheme.
-	err = subscriptionRedirectCheck(mustReq("ftp://sub.example.com/x"), newRedirectVia(1, "http://sub.example.com/sub"))
+	err = subscriptionRedirectCheck(mustReq("ftp://sub.example.com/x"), newRedirectVia(1, "http://sub.example.com/sub"), false)
 	if err == nil || !strings.Contains(err.Error(), "不支持的协议") {
 		t.Fatalf("unsupported scheme: err=%v", err)
 	}
@@ -523,7 +523,7 @@ func TestSubscriptionRedirectCheck(t *testing.T) {
 		"http://169.254.169.254/latest/meta-data",
 		"http://[::1]/sub",
 	} {
-		err := subscriptionRedirectCheck(mustReq(target), newRedirectVia(1, "http://sub.example.com/sub"))
+		err := subscriptionRedirectCheck(mustReq(target), newRedirectVia(1, "http://sub.example.com/sub"), false)
 		if err == nil || !strings.Contains(err.Error(), "内网或本机") {
 			t.Fatalf("private target %q: err=%v", target, err)
 		}
@@ -534,7 +534,7 @@ func TestSubscriptionRedirectCheck(t *testing.T) {
 	crossReq.Header.Set("Proxy-Authorization", "Basic secret")
 	crossReq.Header.Set("Cookie", "sid=secret")
 	crossReq.Header.Set("User-Agent", "FlowGate/0.2.0")
-	if err := subscriptionRedirectCheck(crossReq, newRedirectVia(1, "https://sub.example.com/sub")); err != nil {
+	if err := subscriptionRedirectCheck(crossReq, newRedirectVia(1, "https://sub.example.com/sub"), false); err != nil {
 		t.Fatalf("cross-origin valid redirect failed: %v", err)
 	}
 	for _, h := range []string{"Authorization", "Proxy-Authorization", "Cookie"} {
@@ -840,5 +840,38 @@ func TestParseHTTPProxyNodeLinkWithUserinfo(t *testing.T) {
 	}
 	if tn.Username != "alice" || tn.Password != "s3cret+pw" {
 		t.Fatalf("credentials=%q/%q, want alice/s3cret+pw", tn.Username, tn.Password)
+	}
+}
+
+// Regression: Fetch must keep rejecting loopback/private targets by default and
+// only serve them under the explicit FLOWGATE_SUBSCRIPTION_ALLOW_PRIVATE opt-in
+// (the Swift end-to-end suite spawns flowgated with it set for local fixtures).
+func TestFetchPrivateTargetRequiresExplicitEnvOptIn(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Disposition", `attachment; filename="Loopback.yaml"`)
+		_, _ = w.Write([]byte(`
+proxies:
+  - name: "loopback ss"
+    type: ss
+    server: 127.0.0.1
+    port: 18388
+    cipher: aes-256-gcm
+    password: "secret"
+`))
+	}))
+	defer srv.Close() // http://127.0.0.1:<port>
+
+	if _, err := Fetch(context.Background(), srv.URL, nil, ""); err == nil ||
+		!strings.Contains(err.Error(), "内网或本机") {
+		t.Fatalf("expected SSRF rejection without opt-in, got %v", err)
+	}
+
+	t.Setenv(allowPrivateTargetsEnv, "1")
+	res, err := Fetch(context.Background(), srv.URL, nil, "")
+	if err != nil {
+		t.Fatalf("Fetch with opt-in: %v", err)
+	}
+	if res.Parsed == nil || len(res.Parsed.Tunnels) != 1 || res.Parsed.Tunnels[0].Name != "loopback ss" {
+		t.Fatalf("unexpected parse result: %+v", res.Parsed)
 	}
 }
