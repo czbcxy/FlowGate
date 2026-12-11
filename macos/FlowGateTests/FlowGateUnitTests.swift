@@ -764,6 +764,76 @@ final class FlowGateUnitTests: XCTestCase {
         XCTAssertEqual(SimpleRouting.policy(forAppToken: "Safari.app", in: cfg)?.id, "simple-legacy-1")
         XCTAssertNil(SimpleRouting.policy(forAppToken: "Telegram.app", in: cfg))
     }
+
+    // MARK: - Engine Connection Gate (paste-to-import while engine offline)
+
+    @MainActor
+    func testEngineConnectionGateFastPathWhenAlreadyConnected() async {
+        var connectCalls = 0
+        let ok = await EngineConnectionGate.ensureConnected(
+            isConnecting: { false },
+            isConnected: { true },
+            connect: { connectCalls += 1 },
+            pollIntervalNanos: 1_000_000,
+            maxWaitNanos: 10_000_000
+        )
+        XCTAssertTrue(ok)
+        XCTAssertEqual(connectCalls, 0)
+    }
+
+    @MainActor
+    func testEngineConnectionGateConnectsWhenOffline() async {
+        var connected = false
+        var connectCalls = 0
+        let ok = await EngineConnectionGate.ensureConnected(
+            isConnecting: { false },
+            isConnected: { connected },
+            connect: {
+                connectCalls += 1
+                connected = true
+            },
+            pollIntervalNanos: 1_000_000,
+            maxWaitNanos: 10_000_000
+        )
+        XCTAssertTrue(ok)
+        XCTAssertEqual(connectCalls, 1)
+    }
+
+    @MainActor
+    func testEngineConnectionGateWaitsOutInFlightConnect() async {
+        var connecting = true
+        var connected = false
+        var connectCalls = 0
+        // Simulate the other connect finishing mid-wait.
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 5_000_000)
+            connecting = false
+            connected = true
+        }
+        let ok = await EngineConnectionGate.ensureConnected(
+            isConnecting: { connecting },
+            isConnected: { connected },
+            connect: { connectCalls += 1 },
+            pollIntervalNanos: 1_000_000,
+            maxWaitNanos: 5_000_000_000
+        )
+        XCTAssertTrue(ok)
+        XCTAssertEqual(connectCalls, 0, "an in-flight connect must not be duplicated")
+    }
+
+    @MainActor
+    func testEngineConnectionGateTimesOutWhenConnectStuck() async {
+        var connectCalls = 0
+        let ok = await EngineConnectionGate.ensureConnected(
+            isConnecting: { true },
+            isConnected: { false },
+            connect: { connectCalls += 1 },
+            pollIntervalNanos: 1_000_000,
+            maxWaitNanos: 5_000_000
+        )
+        XCTAssertFalse(ok)
+        XCTAssertEqual(connectCalls, 0, "timeout must report offline, not fire a second connect")
+    }
 }
 
 // Baseline-mock: answers networksetup service/proxy/DNS reads and `route -n get`.

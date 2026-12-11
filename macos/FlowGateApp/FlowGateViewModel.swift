@@ -246,6 +246,17 @@ public final class FlowGateViewModel: ObservableObject {
         }
     }
 
+    /// Waits out any in-flight connect attempt, then connects if still offline.
+    /// Returns whether the engine is reachable afterwards so callers can guard;
+    /// a failed connect already surfaces a banner via connectOrStartEngine.
+    public func ensureEngineConnected() async -> Bool {
+        await EngineConnectionGate.ensureConnected(
+            isConnecting: { self.isConnectingEngine },
+            isConnected: { self.isEngineConnected },
+            connect: { await self.connectOrStartEngine() }
+        )
+    }
+
     public func stopEngine() async {
         stopTrafficStream()
         if systemProxyEnabled {

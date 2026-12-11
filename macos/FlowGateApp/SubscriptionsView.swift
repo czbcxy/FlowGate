@@ -84,6 +84,12 @@ struct SubscriptionsView: View {
                         Text("导入中")
                     }
                     .frame(minWidth: 88)
+                } else if viewModel.isConnectingEngine {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("正在启动引擎…")
+                    }
+                    .frame(minWidth: 88)
                 } else if !importInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button {
                         runImport(input: importInput)
@@ -92,8 +98,8 @@ struct SubscriptionsView: View {
                             .frame(minWidth: 60)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!viewModel.isEngineConnected)
-                    .help("识别不了时点这里手动导入")
+                    .disabled(viewModel.isConnectingEngine)
+                    .help("识别不了时点这里手动导入，没连上会自动先启动引擎")
                 }
             }
 
@@ -110,7 +116,7 @@ struct SubscriptionsView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(!viewModel.isEngineConnected || viewModel.isImportingSubscription)
+                .disabled(viewModel.isConnectingEngine || viewModel.isImportingSubscription)
                 .help("选择 .yaml / .yml / .txt / .list 配置文件，内容将自动导入")
 
                 Text("粘贴即导入，不用点按钮")
@@ -131,12 +137,12 @@ struct SubscriptionsView: View {
         let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         guard SubscriptionLinkDetector.isLikelyImportable(trimmed),
               trimmed != lastAutoImportCandidate,
-              viewModel.isEngineConnected,
               !viewModel.isImportingSubscription else { return }
         autoImportTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled else { return }
             guard importInput.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
+            guard await viewModel.ensureEngineConnected() else { return }
             lastAutoImportCandidate = trimmed
             runImport(input: trimmed)
         }
@@ -144,6 +150,7 @@ struct SubscriptionsView: View {
 
     private func runImport(input: String) {
         Task {
+            guard await viewModel.ensureEngineConnected() else { return }
             let ok = await viewModel.importSubscriptionAuto(
                 input: input,
                 name: customName,
