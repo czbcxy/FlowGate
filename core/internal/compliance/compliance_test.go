@@ -105,6 +105,17 @@ func TestLicenseComplianceGoModAndFullModuleGraph(t *testing.T) {
 	}
 
 	// 3. Inspect full module graph via `go list -m -f '{{.Path}}\t{{.Dir}}' all`.
+	// Modules required by go.mod but only imported under another GOOS (e.g.
+	// windows-only github.com/Microsoft/go-winio on a darwin runner) are absent
+	// from the local module cache, so `go list` reports an empty Dir and the
+	// LICENSE audit silently skipped them whenever the runner's cache happened
+	// to lack them. Download the full build list first so every required
+	// module is audited on every platform.
+	dl := exec.Command("go", "mod", "download")
+	dl.Dir = coreDir
+	if out, dlErr := dl.CombinedOutput(); dlErr != nil {
+		t.Fatalf("go mod download failed: %v\n%s", dlErr, string(out))
+	}
 	cmd := exec.Command("go", "list", "-m", "-f", "{{.Path}}\t{{.Dir}}", "all")
 	cmd.Dir = coreDir
 	out, err := cmd.CombinedOutput()
