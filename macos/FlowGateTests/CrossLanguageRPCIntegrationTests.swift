@@ -307,12 +307,16 @@ final class CrossLanguageRPCIntegrationTests: XCTestCase {
 
     func testSubscriptionImportRefreshProbeAndDiagnoseAllOverRPC() async throws {
         let binaryURL = try buildFlowgatedBinary()
+        // Explicit test-only opt-in so the daemon's SSRF guard lets this suite
+        // fetch subscriptions from its own 127.0.0.1 mock server. Production
+        // spawns never pass extraEnvironment and stay strictly guarded.
         let client = try await daemonManager.startLocalDaemon(
             binaryURL: binaryURL,
             configPath: nil,
             socketPath: socketPath,
             listenAddr: "127.0.0.1:0",
-            startupTimeout: 10.0
+            startupTimeout: 10.0,
+            extraEnvironment: ["FLOWGATE_SUBSCRIPTION_ALLOW_PRIVATE": "1"]
         )
 
         // 1. Start a local HTTP mock subscription server serving YAML + subscription-userinfo headers.

@@ -680,12 +680,16 @@ public final class FlowGateDaemonManager: @unchecked Sendable {
     }
 
     /// Starts `flowgated` in Gear 1 (`local_gateway`) unprivileged mode and waits for Unix socket readiness.
+    /// `extraEnvironment` is merged over the inherited process environment for
+    /// this spawn only — tests use it for explicit daemon opt-ins such as
+    /// `FLOWGATE_SUBSCRIPTION_ALLOW_PRIVATE=1`; production callers pass nothing.
     public func startLocalDaemon(
         binaryURL: URL? = nil,
         configPath: URL? = nil,
         socketPath: String = FlowGateConfigStore.defaultUserSocketPath,
         listenAddr: String? = nil,
-        startupTimeout: TimeInterval = 6.0
+        startupTimeout: TimeInterval = 6.0,
+        extraEnvironment: [String: String] = [:]
     ) async throws -> FlowGateRPCClient {
         let client = FlowGateRPCClient(socketPath: socketPath)
 
@@ -711,6 +715,10 @@ public final class FlowGateDaemonManager: @unchecked Sendable {
             args.append(contentsOf: ["-listen", listenAddr])
         }
         proc.arguments = args
+        if !extraEnvironment.isEmpty {
+            proc.environment = ProcessInfo.processInfo.environment
+                .merging(extraEnvironment) { _, new in new }
+        }
 
         let errPipe = Pipe()
         proc.standardError = errPipe
